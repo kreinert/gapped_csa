@@ -11,9 +11,13 @@
 /find_minimal_gap
 /lower_bound
 /link_stats
+/bench_lookup
 *.o
 *.lp
 a.out
+
+# cache
+*/pycache
 
 # optional vendored libdivsufsort (not required; SA-IS is header-only)
 external/

@@ -2,7 +2,7 @@ CXX      ?= clang++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -pthread
 INCLUDES := -Isrc
 
-BIN := validate gcsa bench_repetition simulate_repeats simulate_random simulate_pangenome compare_algos ilp_baseline lower_bound link_stats
+BIN := validate gcsa bench_repetition simulate_repeats simulate_random simulate_pangenome compare_algos ilp_baseline lower_bound link_stats bench_lookup
 
 all: $(BIN)
 
@@ -38,5 +38,18 @@ lower_bound: src/lower_bound.cpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp sr
 
 link_stats: src/link_stats.cpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp src/compress.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) src/link_stats.cpp -o $@
+
+# Lookup speed of our hash-table layouts and the RapMap designs, against the
+# uncompressed SA. Uses vendored header-only libraries under third_party/
+# (PTHash + bits, BBHash, sparsepp; see third_party/README.md); -isystem keeps
+# their warnings out of the build. Timing runs want the flags the cluster
+# binary will use; -march=native also enables BMI2/popcount where the CPU has them.
+NATIVE := $(shell $(CXX) -march=native -x c++ -E /dev/null >/dev/null 2>&1 && echo -march=native)
+LOOKUP_INCLUDES := -isystem third_party/pthash/include -isystem third_party/pthash/external/bits/include \
+                   -isystem third_party/pthash/external/bits/external/essentials/include \
+                   -isystem third_party/pthash/external/xxHash -isystem third_party/pthash/external/mm_file/include \
+                   -isystem third_party/sparsepp -isystem third_party/BBHash
+bench_lookup: src/bench_lookup.cpp src/lookup.hpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp src/compress.hpp
+	$(CXX) $(CXXFLAGS) $(NATIVE) $(INCLUDES) $(LOOKUP_INCLUDES) src/bench_lookup.cpp -o $@
 
 .PHONY: all clean

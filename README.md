@@ -21,17 +21,21 @@ gapped_csa/
 │   ├── gapped_sa.hpp    # DisLex lextext, gapped SA (SA-IS), Kasai LCP
 │   ├── compress.hpp     # LCP-interval differential compression + query
 │   ├── serialize.hpp    # byte-level H array + select bitvector (S_H) encoding
+│   ├── lookup.hpp       # query-ready layouts of H (middle/compact/fast/semifixed) + RapMap baselines
+│   ├── bench_lookup.cpp # lookup speed + size of those layouts vs the uncompressed SA
 │   ├── main.cpp         # CLI: build / validate / query / size report
 │   ├── compare_algos.cpp
 │   ├── ilp_baseline.cpp # exact |C| ILP over candidate set (cbc/glpsol)
 │   └── validate.cpp     # prints the full SA/LCP table (reproduces the note)
 ├── external/            # (legacy) libdivsufsort — no longer a build dependency
+├── third_party/         # header-only libraries for bench_lookup (see third_party/README.md)
 └── Makefile
 ```
 
 ## Build
 
-Header-only; no external libraries are required:
+Header-only; no external libraries are required (`bench_lookup` uses header-only
+libraries vendored in `third_party/`):
 
 ```bash
 make
@@ -151,6 +155,103 @@ GCSA_PFDP_ITERATE=1 ./gcsa -g genome.fasta -s "#####" --algo pseudoforest-dp
 
 Shapes use `#` (care) and `.` (don't care), e.g. `#.#`, `##.##`, `#..#..#`.
 Contiguous shapes (`#####`) give ordinary k-mers.
+
+### Lookup speed: `bench_lookup`
+
+`bench_lookup` builds the index once, lays out the per-k-mer table in several
+ways (`src/lookup.hpp`), builds each layout a second time from the
+*uncompressed* SA (every k-mer stored as a plain range of C, no links), adds
+the two RapMap index designs as reference baselines, checks every lookup of
+every structure against the SA, then times queries.
+
+```bash
+make bench_lookup        # adds -march=native when the compiler accepts it
+./bench_lookup genome.fasta 21 8 run-dp                      # plain SA, k=21
+./bench_lookup genome.fasta "#####################" 8 run-dp # lextext
+./bench_lookup cached_plain_sa.gsa 21 8 run-dp              # cached plain SA blob
+./bench_lookup genome.fasta 21 8 run-dp --layouts middle,fast,rapmap-hash \
+    --step1 names --queries 1000000 --reps 5 --csv bench_out/lookup.csv --tag ecoli
+```
+
+Arguments are `INPUT SHAPE|K MAX_ADD ALGO` as in `link_stats`; `GCSA_*`
+environment variables apply as usual. Options:
+
+- `--layouts L,..`: any of `middle, compact, fast, semifixed, rapmap-hash,
+  rapmap-mphf` (default: all).
+- `--step1 names|mphf|both`: how our layouts find a k-mer's slot (default
+  `both`, so each layout is built once per choice).
+- `--mphf pthash|bbhash`: the perfect hash, for our layouts and `rapmap-mphf`
+  (default `pthash`; `bbhash` is what RapMap itself uses).
+- `--block B` (compact block size, default 16), `--queries N`, `--reps R`
+  (median is reported), `--verify N|all` (default: all k-mers when there are at
+  most 2M, else a 1M sample), `--no-baseline`, `--csv PATH` (appends),
+  `--tag T`, `--seed S`.
+
+Exit code 2 means a verification failure.
+
+**A lookup is two steps:**
+1. **k-mer → slot number**, and whether the k-mer is in the index at all.
+2. **slot number → entry** (H_offset and/or H_rest), then the positions from C.
+
+All structures of one index share the same packed C: positions in pb bytes, the
+fewest that hold the largest value.
+
+**Step 1** (`--step1`):
+
+| choice | how | membership | slot order |
+|---|---|---|---|
+| `names` | Elias-Fano over the sorted k-mer names; slot = rank of the name. Costs about 2 + 2w − log₂ K bits per k-mer for w care positions | exact (the names are stored) | name order = SA order |
+| `mphf` | minimal perfect hash, about 2.5–4 bits per k-mer whatever w is | names are not stored: decode one position of the slot's k-mer and compare the k-mer at that text position with the query, using the text at 2 bits per base | arbitrary |
+
+**Step 2**, our layouts:
+
+| layout | entry encoding | entry start | rest_pos |
+|---|---|---|---|
+| `middle` | current marker byte + variable-width fields (as `serialize.hpp`) | S_H: Elias-Fano over entry starts | stored |
+| `compact` | marker + fields, **no rest_pos**; blocks of B entries with the running rest sum in a header | S_B: Elias-Fano over block starts, then a scan of ≤ B−1 entries | implicit (running sum); needs step 1 = `names` |
+| `fast` | 16-byte slot: 2 flag bits + 30-bit num, then off_pos, add (or rest_pos); entries with *both* a link and a rest put (rest_pos, rest_num) in an overflow table | direct: slot[i] | stored |
+| `semifixed` | 2 flag bits + 30-bit num, then a 32-bit word per present field | S_H over word offsets | stored |
+
+`rest_pos` can be dropped in `compact` because with step 1 = `names` slots are
+in SA order, and C is in SA order too, so `rest_pos(i) = rest_pos(i−1) + rest_num(i−1)`.
+With a perfect hash the slots are in arbitrary order, so `compact` is skipped.
+`fast` and `semifixed` use 32-bit fields, so they need |C|, positions and
+add < 2^32 and counts < 2^30 (the constructors throw otherwise).
+
+**RapMap baselines** (uncompressed only; both use the same packed full SA):
+
+| layout | step 1 | step 2 |
+|---|---|---|
+| `rapmap-hash` | `spp::sparse_hash_map` from the name to its SA interval; the name is stored, so membership is exact | (begin, end), 4 bytes each. Size measured from the heap (glibc); elsewhere only the entries are counted |
+| `rapmap-mphf` | perfect hash + the same text check as above | begin in pb bytes + 1-byte length; lengths ≥ 255 go in a sparse_hash_map |
+
+These follow RapMap's two index variants: the default dense index and
+`--perfectHash` (`FrugalBooMap`). Two differences: our names are the
+order-preserving names from `shape.hpp`, which also works for gapped shapes,
+instead of 2-bit packed k-mers; and the SA is packed in pb bytes instead of
+int32, so the comparison measures the design rather than the packing.
+
+The libraries are vendored under `third_party/`, header-only; see
+`third_party/README.md` for versions and licenses. S_H and S_B use
+`bits::elias_fano` (from the PTHash authors), the perfect hashes are PTHash and
+BBHash, and the hash map is sparsepp. The `names` Elias-Fano is our own
+(`SampledEliasFano` in `lookup.hpp`): on the pangenome test its membership query
+took ~45 ns, against ~105 ns for `bits::elias_fano::next_geq`, whose `get` is in
+turn the faster one for S_H.
+
+**Output.** Query sets: `kmer` (uniform over distinct k-mers), `occurrence`
+(uniform over text positions, so frequent k-mers are drawn more often) and
+`absent` (random names not in the index). Ops: `cnt` (count only) and `loc`
+(count + write all positions). The `(step 1)` rows time step 1 alone, without
+the text check. Sizes: `step1 B` is the names Elias-Fano or the perfect hash,
+and `text` is the 2-bit text, counted only for structures that need it to
+reject absent k-mers.
+
+CSV columns: `tag, input, shape, algo, max_add, m, kmers, stored, layout,
+index (compressed|baseline|shared), bytes_total, bytes_C, bytes_H, bytes_index,
+bytes_names, bytes_overflow, query_set, op, ns_per_query, positions_per_query,
+queries, reps, block, verify, step1, bytes_text`. `step1` is `names`, `pthash`,
+`bbhash` or `hash`; `bytes_names` holds the step-1 bytes.
 
 ## How it works
 
