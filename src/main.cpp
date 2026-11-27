@@ -10,6 +10,7 @@
 
 #include "compress.hpp"
 #include "serialize.hpp"
+#include "index_file.hpp"
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -236,7 +237,8 @@ static void print_usage(const char* argv0) {
         << "  -q <query>          query string to locate\n"
         << "  -r <reads.fasta>    locate every read in a FASTA\n"
         << "  --algo <name>       greedy-size|greedy-degree|dep-order|pseudoforest-dp|\n"
-        << "                      pseudoforest-dp-iterate | run-dp (default: greedy-size)\n"
+        << "                      pseudoforest-dp-iterate | run-dp | run-pfdp\n"
+        << "                      (default: greedy-size)\n"
         << "  --max-add N         max differential offset (default: 8)\n"
         << "  --sa-cache DIR      reuse a prepared gapped SA from DIR, building and\n"
         << "                      storing it there on a miss. The SA depends only on\n"
@@ -254,6 +256,14 @@ static void print_usage(const char* argv0) {
         << "                      refused rather than used.\n"
         << "  --prepare-only      with --sa-cache, build and store the SA, then exit\n"
         << "                      without compressing.\n"
+        << "  --index-out FILE    after compressing, save the compression result to\n"
+        << "                      FILE (index_file.hpp): which SA ranks were removed\n"
+        << "                      and each k-mer's link. bench_lookup --index reads it\n"
+        << "                      together with the same SA, instead of compressing.\n"
+        << "  --index-cache DIR   the same, into DIR under a name derived from the\n"
+        << "                      text, -s, --algo, --max-add, --phase2-iters,\n"
+        << "                      --min-coverage and the GCSA_* settings; not\n"
+        << "                      rewritten if already there. Prints the path.\n"
         << "  --phase2-iters N    Phase II dirty-generation budget (default: "
         << kPhase2DefaultIters << ").\n"
         << "                      Phase II stops earlier at a fixed point. Applies to\n"
@@ -298,7 +308,7 @@ static void print_usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     std::string genome_path, shape_str = "#.#", query, reads_path;
-    std::string sa_cache_dir, sa_load_path;
+    std::string sa_cache_dir, sa_load_path, index_out, index_cache_dir;
     bool prepare_only = false;
     bool want_table = false, want_sa = false, want_bound = false;
     int max_add = 8;
@@ -317,6 +327,8 @@ int main(int argc, char** argv) {
         else if (k == "--sa-cache") sa_cache_dir = need("--sa-cache");
         else if (k == "--sa-load")  sa_load_path  = need("--sa-load");
         else if (k == "--prepare-only") prepare_only = true;
+        else if (k == "--index-out")   index_out = need("--index-out");
+        else if (k == "--index-cache") index_cache_dir = need("--index-cache");
         else if (k == "--table") want_table = true;
         else if (k == "--sa") want_sa = true;
         else if (k == "--bound") want_bound = true;
@@ -338,8 +350,9 @@ int main(int argc, char** argv) {
             else if (a == "pseudoforest-dp" || a == "pf-dp" || a == "pfdp") algo = CompressAlgo::PseudoforestDp;
             else if (a == "pseudoforest-dp-iterate" || a == "pf-dp-iterate" || a == "pfdp-iterate" || a == "pfdpi") algo = CompressAlgo::PseudoforestDpIterate;
             else if (a == "run-dp" || a == "rundp") algo = CompressAlgo::RunDp;
+            else if (a == "run-pfdp" || a == "runpfdp") algo = CompressAlgo::RunPfdp;
             else {
-                std::cerr << "--algo must be greedy-size|greedy-degree|dep-order|pseudoforest-dp|pseudoforest-dp-iterate|run-dp\n";
+                std::cerr << "--algo must be greedy-size|greedy-degree|dep-order|pseudoforest-dp|pseudoforest-dp-iterate|run-dp|run-pfdp\n";
                 return 1;
             }
         }
@@ -359,6 +372,10 @@ int main(int argc, char** argv) {
     }
     if (!sa_load_path.empty() && !genome_path.empty())
         std::cerr << "[note] --sa-load supplies the text; -g is ignored\n";
+    if (!index_out.empty() && !index_cache_dir.empty()) {
+        std::cerr << "--index-out and --index-cache are alternatives; pass one\n";
+        return 1;
+    }
 
     bool is_example = genome_path.empty() && sa_load_path.empty();
     std::string text;
@@ -514,6 +531,23 @@ int main(int argc, char** argv) {
                            cached_sa_ms, cached_from_disk);
     else if (regular) idx.build(regular_k, text, max_add, algo, phase2_iters);
     else              idx.build(sh, text, max_add, algo, phase2_iters);
+
+    // --index-out / --index-cache: save the compression result so lookup
+    // experiments can reuse it (bench_lookup --index) without recompressing.
+    if (!index_out.empty() || !index_cache_dir.empty()) {
+        const GciHeader h = gci_header_for(idx, regular ? std::string(kGsaPlainKey) : sh.pattern,
+                                           regular ? std::to_string(regular_k) : sh.pattern,
+                                           max_add, phase2_iters, kMinCoverage);
+        const std::string path = !index_out.empty() ? index_out : index_cache_dir + "/" + gci_file_name(h);
+        std::ifstream exists(path, std::ios::binary);
+        if (index_out.empty() && exists.good()) {
+            std::cout << "index-file: " << path << " (already present)\n";
+        } else {
+            std::string werr;
+            if (!gci_save(idx, h, path, &werr)) { std::cerr << "[index] not written: " << werr << "\n"; return 1; }
+            std::cout << "index-file: " << path << " (written)\n";
+        }
+    }
 
     // From here on the INDEX owns the authoritative text: under --sa-load it
     // came out of the blob and the local `text` was never populated, so the

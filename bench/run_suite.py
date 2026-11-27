@@ -314,6 +314,46 @@ def read_sa_meta(cache_dir: "Path | None", ds_name: str, shape: str) -> "dict | 
     return m if (cache_dir / m["blob"]).exists() else None
 
 
+# --- saved compressed indexes (--index-cache) ----------------------------------
+# With --index-cache DIR every gcsa run also saves its compression result
+# (gcsa --index-cache; see src/index_file.hpp), so lookup experiments
+# (bench_lookup --index) can reuse it instead of recompressing. gcsa names the
+# file after a hash of the text and every result-affecting setting; this
+# script adds a readable sidecar per experiment, DIR/meta/<log name>.json,
+# so a job can find the file by (dataset, shape, algo, max_add, phase2).
+
+def index_meta_path(cache_dir: Path, ds_name: str, shape: str, algo: str, max_add: int,
+                    phase2_label: str = "on") -> Path:
+    return cache_dir / "meta" / log_filename(ds_name, shape, algo, max_add, phase2_label).replace(".log", ".json")
+
+
+def read_index_meta(cache_dir: "Path | None", ds_name: str, shape: str, algo: str, max_add: int,
+                    phase2_label: str = "on") -> "dict | None":
+    """The sidecar for one experiment's saved index, or None if there is none
+    (or its index file is gone)."""
+    if cache_dir is None:
+        return None
+    try:
+        with open(index_meta_path(cache_dir, ds_name, shape, algo, max_add, phase2_label)) as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return m if "index" in m and (cache_dir / m["index"]).exists() else None
+
+
+def write_index_meta(cache_dir: Path, ds_name: str, shape: str, algo: str, max_add: int,
+                     phase2_label: str, meta: dict) -> None:
+    p = index_meta_path(cache_dir, ds_name, shape, algo, max_add, phase2_label)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.part")
+    with open(tmp, "w") as f:
+        json.dump(meta, f, indent=1)
+    os.replace(tmp, p)
+
+
+INDEX_FILE_RE = re.compile(r"^index-file: (\S+) \((written|already present)\)", re.M)
+
+
 def write_sa_meta(cache_dir: Path, ds_name: str, shape: str, meta: dict) -> None:
     p = sa_meta_path(cache_dir, ds_name, shape)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -677,7 +717,8 @@ def check_resumable_schema(out_csv: Path) -> None:
 
 
 def run_experiment(bin_dir, path, ds, raw, gz, ratio, shape, algo, max_add,
-                    phase2_label, skip_selftest, extra_env, log_dir, sa_blob=None):
+                    phase2_label, skip_selftest, extra_env, log_dir, sa_blob=None,
+                    index_cache=None):
     """Run one (shape, algo, max_add) experiment for an already-resolved
     dataset and return (row, log_path, log_text, fail_msg) -- pure aside
     from the ./gcsa subprocess call itself, so it's safe to run concurrently
@@ -708,6 +749,8 @@ def run_experiment(bin_dir, path, ds, raw, gz, ratio, shape, algo, max_add,
     cmd = [str(bin_dir / "gcsa")]
     cmd += (["--sa-load", str(sa_blob)] if sa_blob else ["-g", str(path)])
     cmd += ["-s", shape, "--algo", algo, "--max-add", str(max_add)]
+    if index_cache is not None:
+        cmd += ["--index-cache", str(index_cache)]
     t0 = time.perf_counter()
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     row["wall_ms"] = round((time.perf_counter() - t0) * 1000, 1)
@@ -718,6 +761,13 @@ def run_experiment(bin_dir, path, ds, raw, gz, ratio, shape, algo, max_add,
         fail_msg = f"  [FAIL] {ds['name']} {shape} {algo} ma={max_add}: {row['status']}"
     else:
         row.update(parse_gcsa_stdout(r.stdout))
+        if index_cache is not None:
+            # not a CSV column: emit() pops it and writes the index sidecar
+            mi = INDEX_FILE_RE.search(r.stdout)
+            row["_index"] = dict(
+                index=Path(mi.group(1)).name, dataset=ds["name"], shape=shape, algo=algo,
+                max_add=max_add, phase2=phase2_label, env_overrides=overrides,
+                sa_blob=(Path(sa_blob).name if sa_blob else None)) if mi else None
         # The baseline round-trip also covers the H-breakdown invariants (the
         # per-component bytes adding back up to H, and the rest/offset position
         # counts partitioning the SA), so a FAIL there is a real correctness
@@ -792,6 +842,12 @@ def main():
                           "which also keeps the generate/gzip/delete of a concat input out "
                           "of the parallel path entirely. Build the blobs with "
                           "--prepare-run; a cell with no blob falls back to building.")
+    ap.add_argument("--index-cache", default=None, metavar="DIR",
+                     help="also save every run's compression result in DIR (gcsa "
+                          "--index-cache), with a sidecar DIR/meta/<log name>.json per "
+                          "experiment, so bench_lookup --index can reuse it instead of "
+                          "recompressing. Off by default: a full sweep would write one "
+                          "file per (dataset, shape, algo, max_add).")
     ap.add_argument("--prepare-run", action="store_true",
                      help="build the --sa-cache entries for this run's (dataset, shape) "
                           "pairs and exit, running no experiments -- the analogue of "
@@ -913,6 +969,7 @@ def main():
     data_dir = config.resolve("DATA_DIR", args.data_dir)
     tmp_base = config.resolve("TMP_DIR", args.tmp_dir)
     sa_cache = Path(args.sa_cache) if args.sa_cache else None
+    index_cache = Path(args.index_cache).resolve() if args.index_cache else None
     tmp_dir = run_scratch_dir(tmp_base, shard_i, shard_n, args.tmp_tag)
     tmp_scoped = tmp_dir != tmp_base
     out_csv = Path(out_path_str)
@@ -985,6 +1042,9 @@ def main():
 
     if sa_cache is not None and not args.prepare_run:
         require_gcsa_flags(bin_dir, ["--sa-load"])
+    if index_cache is not None and not args.prepare_run:
+        require_gcsa_flags(bin_dir, ["--index-cache"])
+        index_cache.mkdir(parents=True, exist_ok=True)
 
     def blob_for(meta):
         """Absolute path of a prepared blob, or None to build from the genome."""
@@ -1180,6 +1240,10 @@ def main():
 
             def emit(result):
                 row, log_path, log_text, fail_msg = result
+                index_meta = row.pop("_index", None)
+                if index_meta and row.get("status") == "ok":
+                    write_index_meta(index_cache, ds["name"], index_meta["shape"], index_meta["algo"],
+                                     index_meta["max_add"], index_meta["phase2"], index_meta)
                 if fail_msg:
                     log(fail_msg)
                 if log_path is not None:
@@ -1193,7 +1257,7 @@ def main():
                     emit(run_experiment(bin_dir, path, ds, raw, gz, ratio, shape, algo,
                                          max_add, phase2_label, skip_selftest,
                                          extra_env, log_dir,
-                                         blob_for(metas.get(shape))))
+                                         blob_for(metas.get(shape)), index_cache))
             else:
                 # Concurrent subprocess dispatch; all file writes (CSV row,
                 # log file) still happen only here on the main thread, in
@@ -1203,7 +1267,7 @@ def main():
                     futures = [
                         pool.submit(run_experiment, bin_dir, path, ds, raw, gz, ratio,
                                     shape, algo, max_add, phase2_label, skip_selftest,
-                                    extra_env, log_dir, blob_for(metas.get(shape)))
+                                    extra_env, log_dir, blob_for(metas.get(shape)), index_cache)
                         for shape, algo, max_add in todo_jobs
                     ]
                     for fut in concurrent.futures.as_completed(futures):

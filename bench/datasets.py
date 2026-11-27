@@ -715,7 +715,7 @@ SHAPES = [
 # (dirty-set retarget) + LNS pipeline; see compress.hpp's top-of-file
 # CompressAlgo comment. Pass run_suite.py --algos to run a subset.
 ALGOS = ["greedy-size", "greedy-degree", "dep-order", "pseudoforest-dp", "pseudoforest-dp-iterate",
-         "run-dp"]
+         "run-dp", "run-pfdp"]
 # The values every sweep since 2026-09-23 has used.
 MAX_ADDS = [8, 16, 32]
 

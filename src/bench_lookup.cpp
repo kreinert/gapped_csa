@@ -1,36 +1,44 @@
-// bench_lookup.cpp -- lookup speed of the differential k-mer index against the
-// uncompressed suffix-array index, in the four hash-table layouts of
-// lookup.hpp (middle, compact, fast, semifixed).
+// bench_lookup.cpp -- lookup speed and size of the differential k-mer index,
+// in every lookup structure of lookup.hpp, against the uncompressed
+// suffix-array index and the two RapMap index designs.
 //
-// Builds one index exactly as gcsa does (same GCSA_* environment variables,
-// FASTA or a prepared .gsa blob), lays it out in each requested layout, both
-// compressed and as the uncompressed baseline (all m positions in SA order,
-// one rest-only entry per k-mer), checks every answer against the suffix
-// array, then times
-//   count  (number of occurrences; never touches C) and
+// Takes the compressed index either from a file saved by gcsa --index-out /
+// --index-cache (--index FILE; no compression is run), or by compressing here
+// exactly as gcsa does (same GCSA_* environment variables). The SA comes from
+// a prepared .gsa blob or is built from a FASTA. Every structure is built
+// twice: from the compressed index, and uncompressed (all m positions in SA
+// order, one stored range per k-mer). Every answer is checked against the
+// suffix array, then
+//   count  (number of occurrences) and
 //   locate (all positions)
-// for three query sets: k-mers drawn uniformly from the distinct k-mers,
-// k-mers drawn by occurrence (a random SA rank's k-mer; frequent k-mers come
-// up more often), and names that do not occur. Queries are k-mer names, so the
-// cost of turning a string into a name is left out (it is the same for every
-// layout). Single-threaded; each figure is the median over --reps passes.
+// are timed for three query sets: k-mers drawn uniformly from the distinct
+// k-mers, k-mers drawn by occurrence (a random SA rank's k-mer; frequent
+// k-mers come up more often), and names that do not occur. Queries are k-mer
+// names, so turning a string into a name is left out (it is the same for every
+// structure). Single-threaded; each figure is the median over --reps passes.
 //
 //   ./bench_lookup FASTA|BLOB.gsa SHAPE|K MAX_ADD ALGO [options]
 //     ALGO      greedy-size|greedy-degree|dep-order|pseudoforest-dp|
-//               pseudoforest-dp-iterate|run-dp  (or gs gd dep pfdp pfdpi rundp)
+//               pseudoforest-dp-iterate|run-dp|run-pfdp  (or gs gd dep pfdp pfdpi rundp runpfdp)
 //     SHAPE|K   a #/. pattern (lextext/gapped) or a bare k (plain SA)
 //   options
-//     --layouts L,..   middle,compact,fast,semifixed (default: all four)
+//     --index FILE     use this saved compressed index instead of compressing;
+//                      SHAPE, MAX_ADD and ALGO must match the file (checked)
+//     --layouts L,..   middle,compact,fast,semifixed,rapmap-hash,rapmap-mphf
+//                      (default: all)
+//     --step1 S        names|mphf|both: step 1 of our layouts (default both)
+//     --mphf M         pthash|bbhash (default pthash)
 //     --block B        compact block size (default 16)
 //     --queries N      queries per query set (default 1000000)
 //     --reps R         timed passes per measurement, median reported (default 5)
 //     --verify N|all   k-mers whose full answer is checked (default: all when
 //                      there are at most 2,000,000 k-mers, else 1,000,000 sampled)
-//     --no-baseline    skip the uncompressed baselines
-//     --csv PATH       append one row per (layout, index, query set, op)
+//     --no-baseline    skip the uncompressed structures
+//     --csv PATH       append one row per (structure, query set, op)
 //     --tag TEXT       free text copied into the CSV (e.g. the dataset name)
 //     --seed S         query/verification sampling seed (default 1)
 #include "compress.hpp"
+#include "index_file.hpp"
 #include "lookup.hpp"
 #include <chrono>
 #include <cstdio>
@@ -61,11 +69,12 @@ static CompressAlgo parse_algo(const std::string& a) {
     if (a == "pseudoforest-dp" || a == "pfdp") return CompressAlgo::PseudoforestDp;
     if (a == "pseudoforest-dp-iterate" || a == "pfdpi") return CompressAlgo::PseudoforestDpIterate;
     if (a == "run-dp" || a == "rundp") return CompressAlgo::RunDp;
+    if (a == "run-pfdp" || a == "runpfdp") return CompressAlgo::RunPfdp;
     throw std::runtime_error("unknown algorithm " + a);
 }
 
 struct Built {
-    std::string layout, which, step1;   // which: "compressed" | "baseline"; step1: names | pthash | bbhash | hash
+    std::string layout, which, step1;   // which: "compressed" | "uncompressed"; step1: names | pthash | bbhash | hash
     std::unique_ptr<Layout> L;
 };
 
@@ -74,7 +83,7 @@ static bool is_ours(const std::string& l) { return l == "middle" || l == "compac
 int main(int argc, char** argv) {
     if (argc < 5) {
         std::cerr << "usage: bench_lookup FASTA|BLOB.gsa SHAPE|K MAX_ADD ALGO [--layouts L,..] [--step1 names|mphf|both]\n"
-                     "       [--mphf pthash|bbhash] [--block B] [--queries N] [--reps R] [--verify N|all] [--no-baseline]\n"
+                     "       [--index FILE] [--mphf pthash|bbhash] [--block B] [--queries N] [--reps R] [--verify N|all] [--no-baseline]\n"
                      "       [--csv PATH] [--tag T] [--seed S]\n";
         return 1;
     }
@@ -84,12 +93,13 @@ int main(int argc, char** argv) {
     std::vector<std::string> layouts = {"middle", "compact", "fast", "semifixed", "rapmap-hash", "rapmap-mphf"};
     std::string step1 = "both", mphf_kind = "pthash";
     int block = 16, reps = 5; size_t nq = 1000000; long long verify = -1; bool baseline = true;
-    std::string csv, tag; uint64_t seed = 1;
+    std::string csv, tag, index_file; uint64_t seed = 1;
     for (int i = 5; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) throw std::runtime_error(a + " needs a value"); return argv[++i]; };
         if (a == "--layouts") { layouts.clear(); std::stringstream ss(next()); std::string t; while (std::getline(ss, t, ',')) layouts.push_back(t); }
         else if (a == "--step1") step1 = next();
+        else if (a == "--index") index_file = next();
         else if (a == "--mphf") mphf_kind = next();
         else if (a == "--block") block = std::stoi(next());
         else if (a == "--queries") nq = std::stoull(next());
@@ -122,14 +132,29 @@ int main(int argc, char** argv) {
     auto secs = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     const auto t_build = Clock::now();
     CompressedIndex idx;
-    if (is_blob) {
+    GciHeader gh;
+    {
         const std::string key = regular ? std::string(kGsaPlainKey) : sh.pattern;
         GappedSA G; std::string err;
-        if (!gsa_load(G, in, &key, &err)) { std::cerr << "blob: " << err << "\n"; return 1; }
-        if (regular) idx.build_from_plain_sa(std::move(G), std::stoi(shs), A, algo);
-        else         idx.build_from_gsa(std::move(G), A, algo);
-    } else if (regular) idx.build(std::stoi(shs), load_dna(in), A, algo);
-    else                idx.build(sh, load_dna(in), A, algo);
+        if (is_blob) {
+            if (!gsa_load(G, in, &key, &err)) { std::cerr << "blob: " << err << "\n"; return 1; }
+        } else {
+            G = regular ? build_plain_sa(std::stoi(shs), load_dna(in)) : build_gapped_sa(sh, load_dna(in));
+        }
+        if (!index_file.empty()) {
+            // the file must be the compression of this SA with these arguments
+            if (!gci_peek_header(index_file, gh, &err)) { std::cerr << "index: " << err << "\n"; return 1; }
+            const std::string want_shape = regular ? std::to_string(std::stoi(shs)) : sh.pattern;
+            if (gh.shape != want_shape || gh.algo != algo_name(algo) || gh.max_add != A) {
+                std::cerr << "index: " << index_file << " holds shape=" << gh.shape << " algo=" << gh.algo
+                          << " max-add=" << gh.max_add << ", but the arguments say shape=" << want_shape
+                          << " algo=" << algo_name(algo) << " max-add=" << A << "\n";
+                return 1;
+            }
+            if (!gci_load(idx, std::move(G), index_file, gh, &err)) { std::cerr << "index: " << err << "\n"; return 1; }
+        } else if (regular) idx.build_from_plain_sa(std::move(G), std::stoi(shs), A, algo);
+        else                idx.build_from_gsa(std::move(G), A, algo);
+    }
     const double build_s = secs(t_build, Clock::now());
 
     const GappedSA& G = idx.gsa();
@@ -138,9 +163,15 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < K; ++i)
         if (iv[i].name <= iv[i - 1].name) throw std::runtime_error("k-mer names are not increasing in SA order");
     const uint64_t max_name = K ? iv.back().name : 0;
-    std::printf("index: %s  shape=%s  algo=%s  max-add=%d  m=%zu  k-mers=%zu  |C|=%zu (%.1f%% of m)  built in %.1fs\n",
+    std::printf("index: %s  shape=%s  algo=%s  max-add=%d  m=%zu  k-mers=%zu  |C|=%zu (%.1f%% of m)  %s in %.1fs\n",
                 in.c_str(), shs.c_str(), algo_s.c_str(), A, m, K, idx.stored_positions(),
-                100.0 * idx.stored_positions() / std::max<size_t>(1, m), build_s);
+                100.0 * idx.stored_positions() / std::max<size_t>(1, m),
+                index_file.empty() ? "SA loaded/built and compressed" : "SA loaded/built and index restored", build_s);
+    if (!index_file.empty()) {
+        std::printf("index file: %s  (phase2-iters=%d min-coverage=%d", index_file.c_str(), gh.phase2_iters, gh.min_coverage);
+        std::string st = gh.settings; for (char& c : st) if (c == '\n') c = ' ';
+        std::printf("%s%s)\n", st.empty() ? "" : "; settings: ", st.c_str());
+    }
 
     // ---- step 1: the sorted-name map (always: also the reference for absent
     // names) and, if needed, the perfect hash + the 2-bit text ----------------
@@ -187,7 +218,9 @@ int main(int argc, char** argv) {
     comp.name = base.name = [&](size_t i) { return iv[i].name; };
     comp.entry = [&](size_t i) {
         const HashEntry& h = T.at(iv[i].name); Entry e;
-        e.has_offset = h.has_offset; e.off_pos = h.off_pos; e.off_add = h.off_add; e.off_num = h.off_num;
+        // an empty link (off_num == 0; dep-order can emit one) has an off_pos
+        // from a removed rank that is never read: store it as 0 so it fits
+        e.has_offset = h.has_offset; e.off_pos = h.off_num ? h.off_pos : 0; e.off_add = h.off_add; e.off_num = h.off_num;
         e.has_rest = h.has_rest; e.rest_pos = h.rest_pos; e.rest_num = h.rest_num;
         return e;
     };
@@ -205,14 +238,14 @@ int main(int argc, char** argv) {
     for (const auto& l : layouts) {
         if (l == "rapmap-hash") {
             if (!baseline) continue;
-            Built x; x.layout = l; x.which = "baseline"; x.step1 = "hash";
+            Built x; x.layout = l; x.which = "uncompressed"; x.step1 = "hash";
             auto* R = new RapMapHashLayout(base, Pb); x.L.reset(R);
             if (!R->measured()) std::printf("note: heap size not measurable here; rapmap-hash H counts entries only\n");
             built.push_back(std::move(x)); continue;
         }
         if (l == "rapmap-mphf") {
             if (!baseline) continue;
-            Built x; x.layout = l; x.which = "baseline"; x.step1 = mphf.kind();
+            Built x; x.layout = l; x.which = "uncompressed"; x.step1 = mphf.kind();
             x.L.reset(new RapMapMphfLayout(base, mphf, text, Pb));
             built.push_back(std::move(x)); continue;
         }
@@ -223,7 +256,7 @@ int main(int argc, char** argv) {
             for (int b = 0; b < (baseline ? 2 : 1); ++b) {
                 const SourceView& s = b ? (hm ? base_h : base) : (hm ? comp_h : comp);
                 const PackedC& P = b ? Pb : Pc;
-                Built x; x.layout = l; x.which = b ? "baseline" : "compressed"; x.step1 = hm ? mphf.kind() : "names";
+                Built x; x.layout = l; x.which = b ? "uncompressed" : "compressed"; x.step1 = hm ? mphf.kind() : "names";
                 if (l == "middle")         x.L.reset(new MiddleLayout(s, map, &text, P));
                 else if (l == "compact")   x.L.reset(new CompactLayout(s, map, P, block));
                 else if (l == "fast")      x.L.reset(new FastLayout(s, map, &text, P));
@@ -271,15 +304,15 @@ int main(int argc, char** argv) {
                 vset.size(), built.size(), std::min<size_t>(absent.size(), 100000), bad ? "FAIL" : "PASS");
 
     // ---- sizes ---------------------------------------------------------------
-    std::printf("\n%-12s %-7s %-10s %11s %11s %11s %10s %10s %9s %9s %8s\n", "layout", "step1", "index", "total B", "C", "H",
-                "S_H/S_B", "step1 B", "overflow", "text", "vs base");
+    std::printf("\n%-12s %-7s %-12s %11s %11s %11s %10s %10s %9s %9s %8s\n", "layout", "step1", "sa", "total B", "C", "H",
+                "S_H/S_B", "step1 B", "overflow", "text", "vs unc.");
     for (const auto& b : built) {
         const Sizes z = b.L->sizes();
         double rel = 0;
         for (const auto& o : built)
-            if (o.layout == b.layout && o.step1 == b.step1 && o.which == "baseline") rel = 100.0 * z.total() / o.L->sizes().total();
+            if (o.layout == b.layout && o.step1 == b.step1 && o.which == "uncompressed") rel = 100.0 * z.total() / o.L->sizes().total();
         char relbuf[16]; if (is_ours(b.layout)) std::snprintf(relbuf, sizeof relbuf, "%.1f%%", rel); else std::snprintf(relbuf, sizeof relbuf, "-");
-        std::printf("%-12s %-7s %-10s %11zu %11zu %11zu %10zu %10zu %9zu %9zu %8s\n", b.layout.c_str(), b.step1.c_str(), b.which.c_str(),
+        std::printf("%-12s %-7s %-12s %11zu %11zu %11zu %10zu %10zu %9zu %9zu %8s\n", b.layout.c_str(), b.step1.c_str(), b.which.c_str(),
                     z.total(), z.C, z.H, z.index, z.names, z.overflow, z.text, relbuf);
     }
 
@@ -315,31 +348,32 @@ int main(int argc, char** argv) {
         std::ifstream probe(csv); const bool fresh = !probe.good() || probe.peek() == std::ifstream::traits_type::eof();
         cf = std::fopen(csv.c_str(), "a");
         if (!cf) throw std::runtime_error("cannot open " + csv);
-        if (fresh) std::fprintf(cf, "tag,input,shape,algo,max_add,m,kmers,stored,layout,index,bytes_total,bytes_C,bytes_H,"
-                                    "bytes_index,bytes_names,bytes_overflow,query_set,op,ns_per_query,positions_per_query,"
-                                    "queries,reps,block,verify,step1,bytes_text\n");
+        if (fresh) std::fprintf(cf, "tag,input,shape,algo,max_add,m,kmers,stored,layout,sa,bytes_total,bytes_C,bytes_H,"
+                                    "bytes_select,bytes_names,bytes_overflow,query_set,op,ns_per_query,positions_per_query,"
+                                    "queries,reps,block,verify,step1,bytes_text,index_file\n");
     }
     std::printf("\nns per query (median of %d passes, %zu queries each)%s\n", reps, nq,
                 absent_dense ? "  [few absent names below the largest name: absent set is smaller]" : "");
-    std::printf("%-12s %-7s %-10s", "layout", "step1", "index");
+    std::printf("%-12s %-7s %-12s", "layout", "step1", "sa");
     for (const auto& qs : qsets) std::printf(" %10s %10s", (std::string(qs.name) + ":cnt").c_str(), (std::string(qs.name) + ":loc").c_str());
     std::printf("\n");
     // step 1 alone (no verification against the text)
     std::vector<const KmerMap*> maps = {&names};
     if (need_mphf) maps.push_back(&mphf);
     for (const KmerMap* mp : maps) {
-        std::printf("%-12s %-7s %-10s", "(step 1)", mp->kind(), "shared");
+        std::printf("%-12s %-7s %-12s", "(step 1)", mp->kind(), "shared");
         for (const auto& qs : qsets) {
             double ns; time_it([&](uint64_t x) { return (uint64_t)(mp->slot(x) + 1); }, *qs.q, ns);
             std::printf(" %10.1f %10s", ns, "");
-            if (cf) std::fprintf(cf, "%s,%s,%s,%s,%d,%zu,%zu,%zu,step1,shared,%zu,0,0,0,%zu,0,%s,slot,%.2f,0,%zu,%d,%d,%s,%s,0\n",
+            if (cf) std::fprintf(cf, "%s,%s,%s,%s,%d,%zu,%zu,%zu,step1,shared,%zu,0,0,0,%zu,0,%s,slot,%.2f,0,%zu,%d,%d,%s,%s,0,%s\n",
                                  tag.c_str(), in.c_str(), shs.c_str(), algo_s.c_str(), A, m, K, idx.stored_positions(),
-                                 mp->bytes(), mp->bytes(), qs.name, ns, qs.q->size(), reps, block, bad ? "FAIL" : "PASS", mp->kind());
+                                 mp->bytes(), mp->bytes(), qs.name, ns, qs.q->size(), reps, block, bad ? "FAIL" : "PASS", mp->kind(),
+                                 index_file.c_str());
         }
         std::printf("\n");
     }
     for (const auto& b : built) {
-        std::printf("%-12s %-7s %-10s", b.layout.c_str(), b.step1.c_str(), b.which.c_str());
+        std::printf("%-12s %-7s %-12s", b.layout.c_str(), b.step1.c_str(), b.which.c_str());
         const Sizes z = b.L->sizes();
         for (const auto& qs : qsets) {
             double ns_c, ns_l;
@@ -350,11 +384,11 @@ int main(int argc, char** argv) {
             uint64_t npos = 0; for (uint64_t x : *qs.q) npos += b.L->count(x);
             std::printf(" %10.1f %10.1f", ns_c, ns_l);
             if (cf) for (int op = 0; op < 2; ++op)
-                std::fprintf(cf, "%s,%s,%s,%s,%d,%zu,%zu,%zu,%s,%s,%zu,%zu,%zu,%zu,%zu,%zu,%s,%s,%.2f,%.3f,%zu,%d,%d,%s,%s,%zu\n",
+                std::fprintf(cf, "%s,%s,%s,%s,%d,%zu,%zu,%zu,%s,%s,%zu,%zu,%zu,%zu,%zu,%zu,%s,%s,%.2f,%.3f,%zu,%d,%d,%s,%s,%zu,%s\n",
                              tag.c_str(), in.c_str(), shs.c_str(), algo_s.c_str(), A, m, K, idx.stored_positions(),
                              b.layout.c_str(), b.which.c_str(), z.total(), z.C, z.H, z.index, z.names, z.overflow,
                              qs.name, op ? "locate" : "count", op ? ns_l : ns_c, (double)npos / (double)qs.q->size(),
-                             qs.q->size(), reps, block, bad ? "FAIL" : "PASS", b.step1.c_str(), z.text);
+                             qs.q->size(), reps, block, bad ? "FAIL" : "PASS", b.step1.c_str(), z.text, index_file.c_str());
         }
         std::printf("\n");
     }

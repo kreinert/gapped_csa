@@ -538,11 +538,13 @@ public:
     uint64_t count(uint64_t kmer) const override {
         const int64_t i = rank(kmer); if (i < 0) return 0;
         const uint8_t* p = &H_[SH_.get((size_t)i)];
-        const uint8_t m = *p++; uint64_t c = 0;
+        const uint8_t m = *p++; uint64_t c = 0, lpos = 0, ladd = 0;
         if (m & 0x80) { const int wa = ((m >> 3) & 3) + 1, wn = ((m >> 5) & 3) + 1;
-                        if (text_ && !ok(kmer, link_first(read_le(p, pb_), read_le(p + pb_, wa)))) return 0;
+                        lpos = read_le(p, pb_); ladd = read_le(p + pb_, wa);
                         p += pb_ + wa; c += read_le(p, wn); p += wn; }
-        else if (text_ && !ok(kmer, C_->at(read_le(p, pb_)))) return 0;
+        // check against the link's first position, or the stored part's if
+        // there is no link or it is empty (dep-order can emit num == 0)
+        if (text_ && !ok(kmer, c ? link_first(lpos, ladd) : C_->at(read_le(p, pb_)))) return 0;
         if (m & 0x04) { p += pb_; c += read_le(p, (m & 3) + 1); }
         return c;
     }
@@ -555,7 +557,7 @@ public:
             const uint64_t pos = read_le(p, pb_); p += pb_;
             const uint64_t add = read_le(p, wa);  p += wa;
             const uint64_t num = read_le(p, wn);  p += wn;
-            if (text_ && !ok(kmer, link_first(pos, add))) return 0;
+            if (num && text_ && !ok(kmer, link_first(pos, add))) return 0;
             k += emit_link(pos, add, num, out);
         }
         if (m & 0x04) {
@@ -699,7 +701,13 @@ public:
 private:
     std::vector<Slot, AlignedAlloc<Slot, 64>> slots_;
     std::vector<std::pair<uint32_t, uint32_t>> overflow_;
-    int64_t first(const Slot& z) const { return (z.w0 & kBoth) == kRest ? C_->at(z.w1) : link_first(z.w1, z.w2); }
+    // first position: the link's, unless there is none or it is empty
+    int64_t first(const Slot& z) const {
+        const uint32_t f = z.w0 & kBoth;
+        if (f == kRest) return C_->at(z.w1);
+        if ((z.w0 & kNumMask) || f == kLink) return link_first(z.w1, z.w2);
+        return C_->at(overflow_[z.w3].first);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -734,7 +742,7 @@ public:
         const int64_t i = rank(kmer); if (i < 0) return 0;
         const uint32_t* p = &W_[SH_.get((size_t)i)];
         const uint32_t h = p[0];
-        if (text_ && !ok(kmer, (h & kOff) ? link_first(p[1], p[2]) : C_->at(p[1]))) return 0;
+        if (text_ && !ok(kmer, first(p))) return 0;
         uint64_t c = h & kNumMask;
         if ((h & kOff) && (h & kRest)) c += p[4];
         return c;
@@ -742,8 +750,8 @@ public:
     size_t locate(uint64_t kmer, int64_t* out) const override {
         const int64_t i = rank(kmer); if (i < 0) return 0;
         const uint32_t* p = &W_[SH_.get((size_t)i)];
+        if (text_ && !ok(kmer, first(p))) return 0;
         const uint32_t h = *p++; const uint64_t num = h & kNumMask; size_t k = 0;
-        if (text_ && !ok(kmer, (h & kOff) ? link_first(p[0], p[1]) : C_->at(p[0]))) return 0;
         if (h & kOff) { k += emit_link(p[0], p[1], num, out); p += 2;
                         if (h & kRest) k += emit_rest(p[0], p[1], out + k); }
         else if (h & kRest) k += emit_rest(p[0], num, out);
@@ -752,6 +760,14 @@ public:
     Sizes sizes() const override { Sizes z = base_sizes(); z.H = W_.size() * 4; z.index = SH_.bytes(); return z; }
 private:
     std::vector<uint32_t> W_; EliasFano SH_;
+    // first position of the entry at p (header included): the link's, unless
+    // there is none or it is empty, then the stored part's
+    int64_t first(const uint32_t* p) const {
+        const uint32_t h = p[0];
+        if (!(h & kOff)) return C_->at(p[1]);
+        if ((h & kNumMask) || !(h & kRest)) return link_first(p[1], p[2]);
+        return C_->at(p[3]);
+    }
 };
 
 // ---------------------------------------------------------------------------

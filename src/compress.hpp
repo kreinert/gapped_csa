@@ -343,6 +343,7 @@ enum class CompressAlgo {
     PseudoforestDp,        // exact DP on the full out-degree<=1 preference graph (single-fire)
     PseudoforestDpIterate, // same DP, iterated to a fixed point (see compress_pseudoforest_dp_)
     RunDp,                 // exact tree DP on the full-link (run) forest, then greedy partial links
+    RunPfdp,               // pseudoforest-dp-iterate with run-dp's forest supplying the run words' preferences
 };
 
 inline const char* algo_name(CompressAlgo a) {
@@ -353,6 +354,7 @@ inline const char* algo_name(CompressAlgo a) {
         case CompressAlgo::PseudoforestDp:        return "pseudoforest-dp";
         case CompressAlgo::PseudoforestDpIterate: return "pseudoforest-dp-iterate";
         case CompressAlgo::RunDp:                 return "run-dp";
+        case CompressAlgo::RunPfdp:               return "run-pfdp";
     }
     return "?";
 }
@@ -733,6 +735,87 @@ public:
         return R;
     }
 
+    // ---- restoring a saved compression result (index_file.hpp) -------------
+    // A compression run's whole outcome is (a) which SA ranks were removed and
+    // (b) which link each linked k-mer got. Everything else -- C, the hash
+    // table, rank_to_C -- follows from those two and the SA, exactly as
+    // finalize_ derives it. So a saved index stores only (a) and (b), and this
+    // rebuilds the same state finalize_ leaves behind, without compressing.
+    // interval = index into sa_intervals(). off_pos is 64-bit because an empty
+    // link (num == 0, which dep-order can emit) carries an off_pos taken from a
+    // removed rank, i.e. rank_to_C_ == -1; it is never read, but is kept as is.
+    struct SavedLink { uint32_t interval, add, num, reserved; uint64_t off_pos; };
+
+    // regular_k > 0: plain-SA mode with that k (as build_from_plain_sa);
+    // regular_k == 0: gapped/lextext mode (as build_from_gsa).
+    // removed_words: bit r set iff rank r was removed, (m+63)/64 words.
+    // links: sorted by interval. Returns false (and says why) on any
+    // inconsistency with the SA it is applied to.
+    bool restore_compressed(GappedSA&& G, int regular_k, int max_add, CompressAlgo algo,
+                            const std::vector<uint64_t>& removed_words,
+                            const std::vector<SavedLink>& links, std::string* err) {
+        auto fail = [&](const std::string& why) { if (err) *err = why; return false; };
+        G_ = std::move(G);
+        if (regular_k > 0) {
+            G_.shape = Shape::parse(std::string((size_t)regular_k, '#'));
+            regular_mode_ = true; span_ = regular_k; add_stride_ = 1; base_depth_ = regular_k;
+        } else {
+            regular_mode_ = false; span_ = G_.shape.span; add_stride_ = span_; base_depth_ = 1;
+        }
+        max_add_ = std::max(1, max_add);
+        algo_ = algo;
+        phase2_iters_ = 0;
+        const size_t m = G_.m();
+        if (removed_words.size() != (m + 63) / 64) return fail("removed bitmap has the wrong length for this SA");
+        rank_of_.assign(m, 0);
+        for (size_t r = 0; r < m; ++r) rank_of_[G_.sa[r]] = (int32_t)r;
+        removed_words_ = removed_words;
+        removed_.assign(m, 0);
+        kept_count_ = 0;
+        for (size_t r = 0; r < m; ++r) {
+            removed_[r] = (uint8_t)((removed_words_[r >> 6] >> (r & 63)) & 1);
+            if (!removed_[r]) ++kept_count_;
+        }
+        pin_count_.assign(m, 0);
+        pin_owner_.assign(m, 0);
+        multi_pin_owners_.clear();
+        table_.clear();
+        C_.clear();
+
+        // same two passes as finalize_
+        rank_to_C_.assign(m, -1);
+        C_.reserve(kept_count_);
+        for (size_t r = 0; r < m; ++r)
+            if (!removed_[r]) { rank_to_C_[r] = (int64_t)C_.size(); C_.push_back(G_.orig_pos((int32_t)r)); }
+        const std::vector<Interval> intervals = sa_intervals();
+        size_t li = 0;
+        table_.reserve(intervals.size());
+        for (size_t i = 0; i < intervals.size(); ++i) {
+            const Interval& iv = intervals[i];
+            HashEntry e;
+            if (li < links.size() && links[li].interval < i) return fail("links are not sorted by interval");
+            if (li < links.size() && links[li].interval == i) {
+                const SavedLink& L = links[li++];
+                if (L.num > 0 && (L.off_pos > C_.size() || L.off_pos + L.num > C_.size())) return fail("a link points past the end of C");
+                e.has_offset = true; e.off_pos = L.off_pos; e.off_add = L.add; e.off_num = L.num;
+            }
+            int64_t first = -1; uint32_t cnt = 0;
+            for (int32_t r = iv.lo; r < iv.hi; ++r) {
+                if (removed_[r]) continue;
+                if (first < 0) first = rank_to_C_[r];
+                ++cnt;
+            }
+            if (cnt > 0) { e.has_rest = true; e.rest_pos = (uint64_t)first; e.rest_num = cnt; }
+            if (!e.has_offset && !e.has_rest) return fail("a k-mer has neither a link nor stored positions");
+            // every occurrence is either covered by the link or kept in C
+            if ((uint64_t)(e.has_offset ? e.off_num : 0) + cnt != (uint64_t)(iv.hi - iv.lo))
+                return fail("a k-mer's link and stored positions do not add up to its occurrences");
+            table_.emplace(iv.name, e);
+        }
+        if (li != links.size()) return fail("links refer to k-mers beyond the SA's intervals");
+        return true;
+    }
+
 private:
     GappedSA G_;
     int span_ = 1;
@@ -756,6 +839,13 @@ private:
     std::vector<int64_t> C_;
     std::vector<int64_t> rank_to_C_;
     std::unordered_map<uint64_t, HashEntry> table_;
+    // run-pfdp only: per interval index, the run word's forest preference for
+    // the current round (coverage 0 = none); read by build_pseudoforest_graph_.
+    const std::vector<Candidate>* forest_pref_ = nullptr;
+    // run-pfdp only: per interval index, bit 0 = the word's forest preference
+    // reaches an ancestor two or more levels up, bit 1 = the word has run
+    // words below it in the forest (see forest_preferences_).
+    const std::vector<uint8_t>* forest_deep_ = nullptr;
 
     std::vector<int32_t> rank_of_;
     std::vector<uint8_t> removed_;
@@ -2607,6 +2697,22 @@ private:
         }
         auto t_left = Clock::now();
         const size_t after_left = kept_count_;
+        {   // where the deletions come from, by forest role (same breakdown as run-pfdp logs)
+            size_t r_link = 0, r_del = 0, r_none = 0, f_full = 0, f_full_del = 0, f_part = 0, f_part_del = 0, f_none = 0, f_none_mass = 0;
+            for (int32_t v = 0; v < N; ++v) {
+                const Interval& iv = intervals[(size_t)iv_node[(size_t)v]];
+                auto it = accepted.find(iv.name);
+                const int32_t sz = iv.hi - iv.lo;
+                if (par[(size_t)v] < 0) {
+                    if (it != accepted.end()) { ++r_link; r_del += (size_t)it->second.coverage(); } else ++r_none;
+                } else if (it == accepted.end()) { ++f_none; f_none_mass += (size_t)sz; }
+                else if (it->second.coverage() == sz) { ++f_full; f_full_del += (size_t)sz; }
+                else { ++f_part; f_part_del += (size_t)it->second.coverage(); }
+            }
+            gcsa_log("[run-dp] after leftover: roots linked=%zu (-%zu) unlinked=%zu; run words full=%zu (-%zu) partial=%zu (-%zu) "
+                     "kept=%zu (mass %zu)\n", r_link, r_del, r_none, f_full, f_full_del, f_part, f_part_del,
+                     f_none, f_none_mass);
+        }
         gcsa_log("[run-dp] leftover:  |C| %zu -> %zu  (%.1f%% of original kept, -%zu)\n",
                  after_dp, after_left, pct_kept(after_left), after_dp - after_left);
 
@@ -3163,6 +3269,10 @@ private:
         std::unordered_map<uint64_t, std::vector<uint64_t>> children;  // src -> dependents (cycle-internal edge excluded)
         std::vector<std::vector<uint64_t>> cycles;          // each cycle as an ordered node list
         std::unordered_map<uint64_t, uint64_t> cycle_pred;  // cyc[i] -> cyc[i-1] (the excluded edge)
+        // run-pfdp only (empty otherwise): positions a node still deletes when
+        // it does NOT take its posed link -- for a run word, the coverage of its
+        // best partial link -- so keeping it costs |I| - credit, not |I|.
+        std::unordered_map<uint64_t, int64_t> keep_credit;
     };
 
     // Extract one round's preference pseudoforest. `intervals` is always the
@@ -3219,11 +3329,22 @@ private:
         // emplace() (from this or another interval) is a data race even
         // though every interval's own key is unique, because emplace can
         // trigger a rehash that invalidates every other thread's read.
-        std::mutex cand_mu;
+        // Results are collected per interval and inserted afterwards in
+        // interval order, so the maps (and with them the DP's tie-breaking
+        // and the accept order) are the same for every thread count. They
+        // used to be inserted under a mutex in whatever order the threads
+        // finished, which made pseudoforest-dp's |C| vary between identical
+        // multithreaded runs (440 vs 407 on a 2.4k-position test input).
+        // The single-thread result is unchanged. No map is written during
+        // the parallel part, so cache lookups need no lock.
         // Same cap enumerate_candidates_ applies, so we can tell a truncated
         // cached list (may hide candidates) from a complete one (cannot).
         const int cand_cap = gcsa_env_int("GCSA_CAND_CACHE_CAP", kCandCacheDefaultCap);
         std::atomic<size_t> repaired_n{0};
+        std::vector<Candidate> best_of(intervals.size());
+        std::vector<int32_t> credit_of(intervals.size(), 0);
+        std::vector<std::vector<Candidate>> fresh_of(intervals.size());
+        std::vector<uint8_t> fresh_new(intervals.size(), 0);
         gcsa_parallel_for(intervals.size(), [&](size_t i) {
             const Interval& iv = intervals[i];
             // |I|<=2 can never meet kMinCoverage (coverage is a subset of the
@@ -3236,18 +3357,13 @@ private:
             if (iv.hi - iv.lo <= 2) return;
             if (accepted.count(iv.name)) return;  // already resolved: fixed, not a DP node this round
 
-            std::vector<Candidate> fresh;
-            bool cached = false;
-            {
-                std::lock_guard<std::mutex> lock(cand_mu);
-                auto cit = cand_cache.find(iv.name);
-                if (cit != cand_cache.end()) {
-                    fresh = cit->second;  // copy out: can't keep a ref past the unlock
-                    cached = true;
-                }
-            }
-            if (!cached) {
-                fresh = enumerate_candidates_(iv.name, iv.lo, iv.hi, /*avail=*/false);
+            const std::vector<Candidate>* fresh = nullptr;
+            auto cit = cand_cache.find(iv.name);
+            if (cit != cand_cache.end()) {
+                fresh = &cit->second;
+            } else {
+                std::vector<Candidate>& f = fresh_of[i];
+                f = enumerate_candidates_(iv.name, iv.lo, iv.hi, /*avail=*/false);
                 // Stable, not std::sort: pick_best_ (the original, unrefactored
                 // preference pick) scanned enumerate_candidates_'s output in its
                 // native order and kept the first candidate to strictly improve
@@ -3255,13 +3371,15 @@ private:
                 // (coverage, add) candidates arbitrarily and silently pick a
                 // different -- if equally "good" by that metric -- source run,
                 // which can still cascade into a different DP outcome.
-                std::stable_sort(fresh.begin(), fresh.end(), [](const Candidate& a, const Candidate& b){
+                std::stable_sort(f.begin(), f.end(), [](const Candidate& a, const Candidate& b){
                     if (a.coverage() != b.coverage()) return a.coverage() > b.coverage();
                     return a.add > b.add;
                 });
+                fresh_new[i] = 1;
+                fresh = &f;
             }
 
-            Candidate best = best_from_sorted_cache_(fresh, require_avail);
+            Candidate best = best_from_sorted_cache_(*fresh, require_avail);
 
             // Cache-miss repair (reenum). The cached list is round 0's top-`cap`
             // by coverage, chosen with no regard to availability. Once accepts
@@ -3276,13 +3394,99 @@ private:
             // cached, so if none of it is available none exists -- re-enumerating
             // it would be pure waste, and skipping it is what keeps this cheap.
             if (reenum && require_avail && best.coverage() < kMinCoverage
-                && (int)fresh.size() >= cand_cap) {
+                && (int)fresh->size() >= cand_cap) {
                 best = best_candidate_(iv.name, iv.lo, iv.hi, /*require_avail=*/true);
                 if (best.coverage() >= kMinCoverage)
                     repaired_n.fetch_add(1, std::memory_order_relaxed);
             }
 
-            std::lock_guard<std::mutex> lock(cand_mu);
+            // run-pfdp: a run word's preference is its full link to the
+            // topmost ancestor that still has all its ranks, at any distance
+            // (compress_pseudoforest_dp_ fills forest_pref_ before each round).
+            if (forest_pref_ && (*forest_pref_)[i].coverage() >= kMinCoverage) {
+                best = (*forest_pref_)[i];
+                // a run word with run words below it anchors them once its own
+                // full link is gone, which pins its ranks: no fallback for it
+                const bool leaf = !(forest_deep_ && ((*forest_deep_)[i] & 2));
+                // keep credit (leaf run words only): its best partial link, the
+                // fallback if a root's link takes away the block its full link
+                // reads -- counted only when that link reads a word that is not
+                // itself a run word (a run word's ranks go when it takes its
+                // full link in stage F), and not the target root itself
+                if (leaf) for (const auto& c : *fresh) {
+                    if (c.coverage() < kMinCoverage || c.coverage() >= iv.hi - iv.lo) continue;
+                    if (require_avail && !cand_available_(c)) continue;
+                    auto sit = graph.by_name.find(name_of_rank_(c.src_lo));
+                    if (sit == graph.by_name.end()) continue;
+                    if ((*forest_pref_)[(size_t)(sit->second - intervals.data())].coverage() >= kMinCoverage) continue;
+                    if (name_of_rank_(c.src_lo) == name_of_rank_(best.src_lo)) continue;
+                    credit_of[i] = c.coverage();
+                    break;
+                }
+            }
+
+            best_of[i] = std::move(best);
+        });
+
+        // run-pfdp: every other word (roots above all) poses the link with the
+        // best coverage NET of what its source costs. A source that is a run
+        // word preferring its full link must stay whole for this link to
+        // live, which costs that word's |I| (run-dp's price with unlimited
+        // reach) -- but one kept run word serves every word that reads it, so
+        // its |I| is split across the words whose highest-coverage link reads
+        // it (GCSA_RUNPFDP_SHARE=0: not split). Posing the plain
+        // highest-coverage link instead loses roots whose top link reads a run
+        // word: the DP rightly keeps the run word's full link, and by the next
+        // round the root's alternatives read run words that are already
+        // deleted. The DP still decides with the true coverages; this only
+        // changes which single link each word poses.
+        if (forest_pref_) {
+            const bool share = gcsa_env_int("GCSA_RUNPFDP_SHARE", 1) != 0;
+            auto fresh_list = [&](size_t i) -> const std::vector<Candidate>* {
+                if (fresh_new[i]) return &fresh_of[i];
+                auto cit = cand_cache.find(intervals[i].name);
+                return cit == cand_cache.end() ? nullptr : &cit->second;
+            };
+            auto src_index = [&](const Candidate& c) -> int64_t {
+                auto sit = graph.by_name.find(name_of_rank_(c.src_lo));
+                return sit == graph.by_name.end() ? -1 : (int64_t)(sit->second - intervals.data());
+            };
+            auto is_run = [&](int64_t j) { return j >= 0 && (*forest_pref_)[(size_t)j].coverage() >= kMinCoverage; };
+            // readers[j] = words (not run words) whose highest-coverage link reads run word j
+            std::vector<int64_t> top_src(intervals.size(), -1);
+            if (share)
+                gcsa_parallel_for(intervals.size(), [&](size_t i) {
+                    if (is_run((int64_t)i) || best_of[i].coverage() < kMinCoverage) return;
+                    const int64_t j = src_index(best_of[i]);
+                    if (is_run(j) && j != (int64_t)i) top_src[i] = j;
+                });
+            std::vector<uint32_t> readers(intervals.size(), 0);
+            for (size_t i = 0; i < intervals.size(); ++i) if (top_src[i] >= 0) ++readers[(size_t)top_src[i]];
+            gcsa_parallel_for(intervals.size(), [&](size_t i) {
+                const Interval& iv = intervals[i];
+                if (is_run((int64_t)i) || iv.hi - iv.lo <= 2 || accepted.count(iv.name)) return;
+                const std::vector<Candidate>* fresh = fresh_list(i);
+                if (!fresh) return;
+                const Candidate* pick = nullptr;
+                double pick_net = -1e300;
+                for (const auto& c : *fresh) {
+                    if (c.coverage() < kMinCoverage) continue;
+                    if (require_avail && !cand_available_(c)) continue;
+                    const int64_t j = src_index(c);
+                    double price = 0.0;
+                    if (is_run(j) && j != (int64_t)i)
+                        price = (double)(intervals[(size_t)j].hi - intervals[(size_t)j].lo)
+                              / (double)std::max<uint32_t>(1, readers[(size_t)j]);
+                    const double net = (double)c.coverage() - price;
+                    if (net > pick_net) { pick_net = net; pick = &c; }
+                }
+                if (pick && pick_net > 0) best_of[i] = *pick;
+                else if (pick) best_of[i] = Candidate{};   // every link costs more than it saves
+            });
+        }
+        for (size_t i = 0; i < intervals.size(); ++i) {
+            const Interval& iv = intervals[i];
+            Candidate& best = best_of[i];
             if (best.coverage() >= 2) {
                 uint64_t src = name_of_rank_(best.src_lo);
                 // Self-references (src == iv.name) are allowed here: nothing
@@ -3292,8 +3496,9 @@ private:
                 // general rule as any other dependency-free candidate.
                 if (graph.by_name.count(src)) graph.cand.emplace(iv.name, std::move(best));
             }
-            if (!cached) cand_cache.emplace(iv.name, std::move(fresh));
-        });
+            if (fresh_new[i]) cand_cache.emplace(iv.name, std::move(fresh_of[i]));
+            if (credit_of[i] > 0 && graph.cand.count(iv.name)) graph.keep_credit.emplace(iv.name, credit_of[i]);
+        }
         if (t_cand_end) *t_cand_end = std::chrono::steady_clock::now();
         if (reenum && require_avail && std::getenv("GCSA_TIMING"))
             gcsa_log("[timing] reenum: %zu word(s) recovered by re-enumerating a"
@@ -3313,6 +3518,8 @@ private:
             uint64_t v = kv.first;
             const Candidate& vc = kv.second;
             uint64_t src = name_of_rank_(vc.src_lo);
+            if (forest_deep_ && ((*forest_deep_)[(size_t)(graph.by_name.at(v) - intervals.data())] & 1))
+                continue;   // run-pfdp: a deep run word re-anchors instead (forest_preferences_)
             if (!rank_aware) { graph.dep.emplace(v, src); continue; }  // legacy: every candidate is a real dependency
             auto sit = graph.cand.find(src);
             if (sit == graph.cand.end()) continue;  // src has no candidate of its own: can't compress, no dependency
@@ -3438,6 +3645,10 @@ private:
             return it == graph.by_name.end() ? 0 : (it->second->hi - it->second->lo);
         };
         auto has_pref = [&](uint64_t n) { return graph.cand.count(n) != 0; };
+        auto keep_cost = [&](uint64_t n) -> long long {
+            auto it = graph.keep_credit.find(n);
+            return isize(n) - (it == graph.keep_credit.end() ? 0 : it->second);
+        };
         auto children_of = [&](uint64_t n) -> const std::vector<uint64_t>& {
             static const std::vector<uint64_t> kEmpty;
             auto it = graph.children.find(n);
@@ -3454,7 +3665,7 @@ private:
             if (it != memo.end()) return it->second;
 
             const auto& ch = children_of(v);
-            long long cost_keep = isize(v);
+            long long cost_keep = keep_cost(v);
             for (uint64_t w : ch) cost_keep += solve(w, /*src_ok=*/true).cost;
 
             long long cost_comp = std::numeric_limits<long long>::max();
@@ -3494,7 +3705,7 @@ private:
             int L = (int)cyc.size();
 
             // Scenario A: cyc[0] forced KEEP (always valid on its own).
-            long long costA = isize(cyc[0]);
+            long long costA = keep_cost(cyc[0]);
             for (uint64_t w : children_of(cyc[0])) costA += solve(w, true).cost;
             std::vector<char> statusA(L, 1);
             {
@@ -3740,6 +3951,158 @@ private:
         return n;
     }
 
+    // ---- run-pfdp: the full-link forest, as run-dp builds it -------------
+    // Word u is the parent of word v when every occurrence of v is preceded,
+    // one add step back, by u, and those predecessors form one contiguous,
+    // LCP-joined block of I_u (exactly compress_run_dp_'s step 1, kept as a
+    // copy so run-dp's own code and results stay untouched). Nodes are the
+    // words with |I| >= kMinCoverage; `order` is top-down (roots first).
+    struct FullLinkForest {
+        std::vector<int32_t> iv_node;   // node -> interval index
+        std::vector<int32_t> par;       // node -> parent node, -1 = root
+        std::vector<int32_t> depth;     // node -> distance to its root
+        std::vector<int32_t> order;     // top-down
+        std::vector<int32_t> nkids;     // node -> number of children
+        size_t n_roots = 0;
+    };
+    FullLinkForest build_full_link_forest_(const std::vector<Interval>& intervals) const {
+        FullLinkForest F;
+        const size_t m = G_.m();
+        const int32_t W = (int32_t)intervals.size();
+        std::vector<int32_t> iv_of(m, -1);
+        for (int32_t i = 0; i < W; ++i)
+            for (int32_t r = intervals[(size_t)i].lo; r < intervals[(size_t)i].hi; ++r) iv_of[(size_t)r] = i;
+        std::vector<int32_t> parent((size_t)W, -1);
+        gcsa_parallel_for((size_t)W, [&](size_t ii) {   // each i writes only parent[i]
+            const int32_t i = (int32_t)ii;
+            const Interval& iv = intervals[ii];
+            const int32_t sz = iv.hi - iv.lo;
+            if (sz < kMinCoverage) return;
+            int32_t pi = -1, qmin = INT32_MAX, qmax = -1;
+            for (int32_t r = iv.lo; r < iv.hi; ++r) {
+                const int64_t y = pred_lexpos_(r, 1);
+                if (y < 0) return;
+                const int32_t q = rank_of_[(size_t)y];
+                const int32_t qi = iv_of[(size_t)q];
+                if (pi < 0) pi = qi; else if (qi != pi) return;
+                qmin = std::min(qmin, q); qmax = std::max(qmax, q);
+            }
+            if (pi < 0 || pi == i || qmax - qmin + 1 != sz) return;
+            for (int32_t q = qmin + 1; q <= qmax; ++q)
+                if ((int)G_.lcp[(size_t)q] < 1 + base_depth_) return;
+            parent[ii] = pi;
+        });
+        std::vector<int32_t> node_of((size_t)W, -1);
+        for (int32_t i = 0; i < W; ++i)
+            if (intervals[(size_t)i].hi - intervals[(size_t)i].lo >= kMinCoverage) {
+                node_of[(size_t)i] = (int32_t)F.iv_node.size(); F.iv_node.push_back(i);
+            }
+        const int32_t N = (int32_t)F.iv_node.size();
+        F.par.assign((size_t)N, -1);
+        std::vector<int32_t> nchild((size_t)N + 1, 0);
+        for (int32_t v = 0; v < N; ++v) {
+            const int32_t p = parent[(size_t)F.iv_node[(size_t)v]];
+            if (p >= 0) { F.par[(size_t)v] = node_of[(size_t)p]; ++nchild[(size_t)F.par[(size_t)v] + 1]; }
+            else ++F.n_roots;
+        }
+        for (int32_t v = 0; v < N; ++v) nchild[(size_t)v + 1] += nchild[(size_t)v];
+        std::vector<int32_t> kids((size_t)nchild[(size_t)N]);
+        {
+            std::vector<int32_t> fill(nchild.begin(), nchild.end() - 1);
+            for (int32_t v = 0; v < N; ++v)
+                if (F.par[(size_t)v] >= 0) kids[(size_t)fill[(size_t)F.par[(size_t)v]]++] = v;
+        }
+        F.nkids.assign((size_t)N, 0);
+        for (int32_t v = 0; v < N; ++v) F.nkids[(size_t)v] = nchild[(size_t)v + 1] - nchild[(size_t)v];
+        F.order.reserve((size_t)N);
+        F.depth.assign((size_t)N, 0);
+        for (int32_t v = 0; v < N; ++v) if (F.par[(size_t)v] < 0) F.order.push_back(v);
+        for (size_t h = 0; h < F.order.size(); ++h) {
+            const int32_t v = F.order[h];
+            for (int32_t t = nchild[(size_t)v]; t < nchild[(size_t)v + 1]; ++t) {
+                const int32_t c = kids[(size_t)t];
+                F.depth[(size_t)c] = F.depth[(size_t)v] + 1;
+                F.order.push_back(c);
+            }
+        }
+        return F;
+    }
+
+    // run-pfdp: each unresolved non-root forest word's preferred candidate
+    // for the next round, indexed by interval: its full link to the topmost
+    // proper ancestor none of whose ranks has been removed, at any distance
+    // (in round 0, the root). Coverage 0 = no such link available (no intact
+    // ancestor, the word's own ranks pinned, ...); the word then keeps its
+    // ordinary preference. Returns the number of preferences set.
+    //
+    // `deep` marks preferences that reach two or more levels up. Only a word
+    // whose target is its own parent gets a conflict edge in the DP graph:
+    // if the target takes a partial link and loses ranks, a deeper word does
+    // not stay lost -- it re-anchors to the kept word below the target in the
+    // next round. Posing an edge from every descendant would charge a root's
+    // partial link with its whole run instead of the one level that really
+    // must stay (run-dp's "lost anchoring"); measured on a 10-genome E. coli
+    // pangenome with lextext k = 21, that turned down ~10k root links run-dp
+    // takes and cost 2 % of the deletions.
+    //
+    // `target` (per interval, kept by the caller across calls) remembers the
+    // ancestor node each preference points at. When the topmost intact
+    // ancestor is still that node and last call's link is still available,
+    // the link is reused instead of re-enumerated: the same result, without
+    // a candidate enumeration per run word per round.
+    size_t forest_preferences_(const std::vector<Interval>& intervals, const FullLinkForest& F,
+                               const std::unordered_map<uint64_t, Candidate>& accepted,
+                               std::vector<Candidate>& pref, std::vector<uint8_t>& deep,
+                               std::vector<int32_t>& target, int* max_add_seen) const {
+        const int32_t N = (int32_t)F.iv_node.size();
+        std::vector<Candidate> prev;
+        prev.swap(pref);
+        if (prev.size() != intervals.size() || target.size() != intervals.size()) {
+            prev.assign(intervals.size(), Candidate{});
+            target.assign(intervals.size(), -1);
+        }
+        pref.assign(intervals.size(), Candidate{});
+        deep.assign(intervals.size(), 0);
+        std::vector<uint8_t> intact((size_t)N, 1);
+        for (int32_t v = 0; v < N; ++v) {
+            const Interval& iv = intervals[(size_t)F.iv_node[(size_t)v]];
+            for (int32_t r = iv.lo; r < iv.hi; ++r) if (removed_[(size_t)r]) { intact[(size_t)v] = 0; break; }
+        }
+        std::vector<int32_t> topi((size_t)N, -1);   // topmost intact proper ancestor
+        for (int32_t v : F.order) {
+            const int32_t p = F.par[(size_t)v];
+            if (p >= 0) topi[(size_t)v] = topi[(size_t)p] >= 0 ? topi[(size_t)p] : (intact[(size_t)p] ? p : -1);
+        }
+        std::atomic<size_t> n_set{0};
+        std::atomic<int> max_add{0};
+        gcsa_parallel_for((size_t)N, [&](size_t vv) {   // each v writes only pref/target[iv_node[v]]
+            const int32_t a = topi[vv];
+            const int32_t i = F.iv_node[vv];
+            const int32_t was = target[(size_t)i];
+            target[(size_t)i] = -1;
+            if (a < 0) return;
+            const Interval& iv = intervals[(size_t)i];
+            if (accepted.count(iv.name)) return;
+            const int d = F.depth[vv] - F.depth[(size_t)a];
+            auto found = [&](Candidate&& c) {
+                pref[(size_t)i] = std::move(c);
+                target[(size_t)i] = a;
+                deep[(size_t)i] = (uint8_t)((d >= 2 ? 1 : 0) | (F.nkids[vv] > 0 ? 2 : 0));
+                n_set.fetch_add(1, std::memory_order_relaxed);
+                int cur = max_add.load();
+                while (d > cur && !max_add.compare_exchange_weak(cur, d)) {}
+            };
+            if (was == a && prev[(size_t)i].coverage() == iv.hi - iv.lo && cand_available_(prev[(size_t)i])) {
+                found(std::move(prev[(size_t)i]));
+                return;
+            }
+            for (auto& c : enumerate_candidates_(iv.name, iv.lo, iv.hi, /*avail=*/true, /*only_add=*/d))
+                if (c.coverage() == iv.hi - iv.lo) { found(std::move(c)); break; }
+        });
+        if (max_add_seen) *max_add_seen = std::max(*max_add_seen, max_add.load());
+        return n_set.load();
+    }
+
     // "Extract preference, solve exactly" DP (exact_pseudoforest_dp.pdf,
     // "Sparsifying the graph"): one preference-graph extraction over every
     // unresolved interval, one exact DP solve, then (by default) straight to
@@ -3801,7 +4164,8 @@ private:
         // (CompressAlgo::PseudoforestDpIterate); GCSA_PFDP_ITERATE=1 remains
         // as a legacy override that also turns iteration on for plain
         // --algo pseudoforest-dp.
-        const bool iterate = (algo_ == CompressAlgo::PseudoforestDpIterate) || [] {
+        const bool run_pfdp = (algo_ == CompressAlgo::RunPfdp);
+        const bool iterate = (algo_ == CompressAlgo::PseudoforestDpIterate) || run_pfdp || [] {
             const char* e = std::getenv("GCSA_PFDP_ITERATE");
             return e && std::atoi(e) != 0;
         }();
@@ -3837,6 +4201,96 @@ private:
         size_t rounds = 0;
         bool budget_capped = false;   // loop cut short by GCSA_PFDP_MAX_ROUNDS
 
+        // run-pfdp: run-dp's full-link forest supplies every run word's
+        // preference (a full link to its topmost intact ancestor, at any
+        // distance) instead of its best link within --max-add; roots and
+        // every other word keep their ordinary preference. The preferences
+        // still form a pseudoforest (one source per word), so the same exact
+        // DP decides, in one problem, between a root taking a partial link
+        // and its run words keeping their full links through it.
+        FullLinkForest forest;
+        std::vector<Candidate> fpref;
+        std::vector<uint8_t> fdeep;
+        std::vector<int32_t> ftarget;
+        double forest_ms = 0.0;
+        int max_full_add = 0;
+        size_t n_forest_pref0 = 0;
+        size_t n_root_rounds = 0, n_root_links = 0, n_forest_full = 0;
+        if (run_pfdp) {
+            auto tf0 = Clock::now();
+            forest = build_full_link_forest_(intervals);
+            forest_ms = std::chrono::duration<double, std::milli>(Clock::now() - tf0).count();
+            gcsa_log("[%s] full-link forest: %zu nodes, %zu roots\n", label, forest.iv_node.size(), forest.n_roots);
+
+            // Stage R: roots (and every other non-run word) first, in exact DP
+            // rounds. The graph holds the run words too, each posing its full
+            // link, so "keep run word u whole for the words that read it" and
+            // "a root that takes a partial link loses its direct children" are
+            // priced exactly inside the DP. But only the non-run words' chosen
+            // links are accepted: the run words' full links wait for stage F,
+            // so the roots' ranks stay unpinned and a root that loses a round
+            // can pose another link in the next (as in run-dp, where roots
+            // claim before any full link exists). Repeats until a round
+            // accepts nothing.
+            for (;;) {
+                auto tp0 = Clock::now();
+                const size_t nf = forest_preferences_(intervals, forest, accepted, fpref, fdeep, ftarget, &max_full_add);
+                forest_ms += std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                if (n_root_rounds == 0) n_forest_pref0 = nf;
+                forest_pref_ = &fpref;
+                forest_deep_ = &fdeep;
+                auto tg0 = Clock::now();
+                Clock::time_point tg_cand = tg0;
+                ConflictGraph graph = build_pseudoforest_graph_(intervals, accepted, /*require_avail=*/n_root_rounds > 0,
+                                                                cand_cache, rank_aware, reenum, &tg_cand);
+                forest_pref_ = nullptr;
+                forest_deep_ = nullptr;
+                auto tg1 = Clock::now();
+                cand_ms += std::chrono::duration<double, std::milli>(tg_cand - tg0).count();
+                graph_ms += std::chrono::duration<double, std::milli>(tg1 - tg_cand).count();
+                if (graph.cand.empty()) break;
+                auto td0 = Clock::now();
+                std::unordered_map<uint64_t, Candidate> chosen = solve_pseudoforest_dp_(graph, rank_aware, trace);
+                dp_ms += std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+                total_dp_nodes += graph.cand.size();
+                total_cycles += graph.cycles.size();
+                for (auto it = chosen.begin(); it != chosen.end(); ) {   // run words wait for stage F
+                    if (fpref[(size_t)(graph.by_name.at(it->first) - intervals.data())].coverage() >= kMinCoverage)
+                        it = chosen.erase(it);
+                    else ++it;
+                }
+                const size_t before = kept_count_;
+                auto ta0 = Clock::now();
+                accept_pseudoforest_chosen_(chosen, graph.by_name, accepted, trace);
+                accept_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta0).count();
+                total_chosen += chosen.size();
+                n_root_links += chosen.size();
+                gcsa_log("[%s] stage R round %zu: %zu run word(s) posed full links; DP on %zu nodes; accepted %zu "
+                         "non-run link(s), |C| %zu -> %zu\n", label, n_root_rounds, nf, graph.cand.size(),
+                         chosen.size(), before, kept_count_);
+                ++n_root_rounds;
+                if (chosen.empty()) break;
+                if (max_rounds && n_root_rounds >= max_rounds) break;
+            }
+
+            // Stage F: every run word with an intact ancestor takes its full
+            // link to the topmost one, top-down (run-dp's unlimited-reach
+            // rule); run words a root link reads (pinned) stay whole, and below
+            // a root that gave up ranks the topmost kept word anchors the rest.
+            auto tf1 = Clock::now();
+            forest_preferences_(intervals, forest, accepted, fpref, fdeep, ftarget, &max_full_add);
+            const size_t before_f = kept_count_;
+            for (int32_t v : forest.order) {
+                const int32_t i = forest.iv_node[(size_t)v];
+                Candidate& c = fpref[(size_t)i];
+                if (c.coverage() < kMinCoverage || accepted.count(intervals[(size_t)i].name)) continue;
+                if (!cand_available_(c)) continue;
+                accept_(c, accepted); ++n_forest_full;
+            }
+            forest_ms += std::chrono::duration<double, std::milli>(Clock::now() - tf1).count();
+            gcsa_log("[%s] stage F: %zu full link(s), |C| %zu -> %zu\n", label, n_forest_full, before_f, kept_count_);
+        }
+
         for (;;) {
             // Round 0 matches the original algorithm's single pass exactly
             // (require_avail=false: each node's globally-best candidate,
@@ -3844,8 +4298,9 @@ private:
             // still-unresolved node's best candidate that is still
             // available given what earlier rounds already accepted -- the
             // "extract a second set of preferences that do not conflict
-            // with the fixed solution" step from the doc.
-            const bool require_avail = (rounds > 0);
+            // with the fixed solution" step from the doc. In run-pfdp these
+            // rounds come after stages R and F, so availability always counts.
+            const bool require_avail = (rounds > 0) || run_pfdp;
             gcsa_log("[%s] round %zu: preference graph build%s...\n", label, rounds,
                      (require_avail && reenum) ? " (re-enumerating)" : "");
             auto t_graph0 = Clock::now();
@@ -3899,6 +4354,43 @@ private:
             "[%s] DP alone (%zu round%s): |C| %zu -> %zu  (%.1f%% of original kept, -%zu)\n",
             label, rounds, rounds == 1 ? "" : "s", m0, after_dp, pct_kept(after_dp), m0 - after_dp);
 
+        if (run_pfdp) {   // where the deletions come from, by forest role
+            size_t r_link = 0, r_del = 0, f_full = 0, f_full_del = 0, f_part = 0, f_part_del = 0, f_none = 0, f_none_mass = 0, r_none = 0;
+            for (int32_t v = 0; v < (int32_t)forest.iv_node.size(); ++v) {
+                const Interval& iv = intervals[(size_t)forest.iv_node[(size_t)v]];
+                auto it = accepted.find(iv.name);
+                const int32_t sz = iv.hi - iv.lo;
+                if (forest.par[(size_t)v] < 0) {
+                    if (it != accepted.end()) { ++r_link; r_del += (size_t)it->second.coverage(); } else ++r_none;
+                } else if (it == accepted.end()) { ++f_none; f_none_mass += (size_t)sz; }
+                else if (it->second.coverage() == sz) { ++f_full; f_full_del += (size_t)sz; }
+                else { ++f_part; f_part_del += (size_t)it->second.coverage(); }
+            }
+            gcsa_log("[%s] after DP: roots linked=%zu (-%zu) unlinked=%zu; run words full=%zu (-%zu) partial=%zu (-%zu) "
+                     "kept=%zu (mass %zu)\n", label, r_link, r_del, r_none, f_full, f_full_del, f_part, f_part_del,
+                     f_none, f_none_mass);
+        }
+
+        // run-pfdp: before the ordinary leftover sweep (which only searches up
+        // to --max-add), give every still-unresolved run word its full link to
+        // the topmost intact ancestor if that link is available now, top-down.
+        size_t n_forest_left = 0;
+        if (run_pfdp) {
+            auto tf0 = Clock::now();
+            forest_preferences_(intervals, forest, accepted, fpref, fdeep, ftarget, &max_full_add);
+            for (int32_t v : forest.order) {
+                const int32_t i = forest.iv_node[(size_t)v];
+                Candidate& c = fpref[(size_t)i];
+                if (c.coverage() < kMinCoverage || accepted.count(intervals[(size_t)i].name)) continue;
+                if (!cand_available_(c)) continue;
+                accept_(c, accepted); ++n_forest_left;
+            }
+            fpref.clear(); fpref.shrink_to_fit();
+            forest_ms += std::chrono::duration<double, std::milli>(Clock::now() - tf0).count();
+            gcsa_log("[%s] forest leftover: %zu full link(s); |C| now %zu; full-link preferences in round 0: %zu, "
+                     "largest full-link add %d\n", label, n_forest_left, kept_count_, n_forest_pref0, max_full_add);
+        }
+
         gcsa_log("[%s] leftover greedy...\n", label);
         auto t_left0 = Clock::now();
         // Only an iterating, re-enumerating run that reached its own fixed point
@@ -3948,6 +4440,9 @@ private:
                 phase2_total / std::max(1.0, phase1_ms),
                 total_dp_nodes, total_cycles, total_chosen, n_leftover,
                 accepted.size(), kept_count_, nthreads);
+            if (run_pfdp)
+                gcsa_log("[timing] %s forest=%.1fms forest_leftover=%zu max_full_add=%d\n",
+                         label, forest_ms, n_forest_left, max_full_add);
         }
     }
 
@@ -3976,6 +4471,8 @@ private:
             compress_pseudoforest_dp_(intervals, accepted);
         else if (algo_ == CompressAlgo::RunDp)
             compress_run_dp_(intervals, accepted);
+        else if (algo_ == CompressAlgo::RunPfdp)
+            compress_pseudoforest_dp_(intervals, accepted);   // forest-aware; see run-pfdp there
         else if (algo_ == CompressAlgo::GreedyDegree)
             compress_greedy_degree_(intervals, accepted);
         else

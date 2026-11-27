@@ -21,6 +21,7 @@ gapped_csa/
 │   ├── gapped_sa.hpp    # DisLex lextext, gapped SA (SA-IS), Kasai LCP
 │   ├── compress.hpp     # LCP-interval differential compression + query
 │   ├── serialize.hpp    # byte-level H array + select bitvector (S_H) encoding
+│   ├── index_file.hpp   # save/load a compression result (gcsa --index-out, bench_lookup --index)
 │   ├── lookup.hpp       # query-ready layouts of H (middle/compact/fast/semifixed) + RapMap baselines
 │   ├── bench_lookup.cpp # lookup speed + size of those layouts vs the uncompressed SA
 │   ├── main.cpp         # CLI: build / validate / query / size report
@@ -67,6 +68,8 @@ make
 ./gcsa --algo pseudoforest-dp-iterate     # same DP, iterated to a fixed point, + Phase II
 ./gcsa --algo run-dp                      # exact tree DP on the run (full-link) forest, then
                                           # priced partial links for the roots, + Phase II
+./gcsa --algo run-pfdp                    # run-dp's forest + pseudoforest-dp's exact DP for the
+                                          # roots, before any full link is placed, + Phase II
 # run-dp's root handling (see "Run-aware compression" below):
 #   GCSA_RUNDP_ROOTS_FIRST=2  priced (default)   =1 greedy roots first   =0 DP first
 # run-dp's full links reach any kept ancestor by default (their adds can go
@@ -115,6 +118,19 @@ GCSA_THREADS=8   ./gcsa -g genome.fasta -s "#####" --algo pseudoforest-dp   # pa
 # sidecar, sa/meta/<dataset>__plain.json, so `--prepare-run --shapes 21` also
 # prepares k=30 (and every other k), and --prepare-run builds each plain SA once
 # even when several integer shapes are requested across shards.
+# The compression result can be saved too, so lookup experiments (bench_lookup
+# --index) reuse it instead of recompressing (src/index_file.hpp). The file
+# holds which SA ranks were removed and each k-mer's link -- m/8 bytes plus 24
+# per link, a tenth of the SA blob -- and is read together with that same SA.
+# --index-cache names it after the text and every setting that changes the
+# result (-s, --algo, --max-add, --phase2-iters, --min-coverage, GCSA_*
+# variables other than TIMING/QUIET/SKIP_SELFTEST/THREADS/TRACE_*), and does not
+# rewrite an existing file; --index-out writes exactly the path given:
+./gcsa -s 21 --sa-load /scratch/sa/<hash>.gsa --algo run-dp --index-cache /scratch/gci
+./gcsa -s 21 --sa-load /scratch/sa/<hash>.gsa --algo run-dp --index-out ecoli_21_rundp.gci
+# run_suite.py --index-cache DIR does the same for every run of a sweep, plus a
+# readable sidecar DIR/meta/<dataset>__<shape>__<algo>__ma<A>.json naming the
+# file (bench/run_suite.py read_index_meta finds it).
 # Phase II runs a fixed 100 dirty generations (or fewer, if it reaches a fixed
 # point first). A budget below the fixed point may increase |C|:
 ./gcsa -g genome.fasta -s "#####" --algo pseudoforest-dp --phase2-iters 25
@@ -158,8 +174,9 @@ Contiguous shapes (`#####`) give ordinary k-mers.
 
 ### Lookup speed: `bench_lookup`
 
-`bench_lookup` builds the index once, lays out the per-k-mer table in several
-ways (`src/lookup.hpp`), builds each layout a second time from the
+`bench_lookup` takes one compressed index -- from a file saved by gcsa
+(`--index`), or by compressing itself -- lays out the per-k-mer table in
+several ways (`src/lookup.hpp`), builds each layout a second time from the
 *uncompressed* SA (every k-mer stored as a plain range of C, no links), adds
 the two RapMap index designs as reference baselines, checks every lookup of
 every structure against the SA, then times queries.
@@ -171,11 +188,19 @@ make bench_lookup        # adds -march=native when the compiler accepts it
 ./bench_lookup cached_plain_sa.gsa 21 8 run-dp              # cached plain SA blob
 ./bench_lookup genome.fasta 21 8 run-dp --layouts middle,fast,rapmap-hash \
     --step1 names --queries 1000000 --reps 5 --csv bench_out/lookup.csv --tag ecoli
+# reuse a saved compression (gcsa --index-out / --index-cache): no compression
+# here, so a rerun takes seconds instead of the compression time
+./bench_lookup cached_plain_sa.gsa 21 8 run-dp --index /scratch/gci/<hash>.gci
 ```
+
+With `--index`, the input must be the SA the file was computed on (the same
+blob, or the same FASTA), and `SHAPE|K`, `MAX_ADD` and `ALGO` must match the
+file; anything else is refused. The settings recorded in the file are printed.
 
 Arguments are `INPUT SHAPE|K MAX_ADD ALGO` as in `link_stats`; `GCSA_*`
 environment variables apply as usual. Options:
 
+- `--index FILE`: use a saved compressed index instead of compressing.
 - `--layouts L,..`: any of `middle, compact, fast, semifixed, rapmap-hash,
   rapmap-mphf` (default: all).
 - `--step1 names|mphf|both`: how our layouts find a k-mer's slot (default
@@ -184,7 +209,8 @@ environment variables apply as usual. Options:
   (default `pthash`; `bbhash` is what RapMap itself uses).
 - `--block B` (compact block size, default 16), `--queries N`, `--reps R`
   (median is reported), `--verify N|all` (default: all k-mers when there are at
-  most 2M, else a 1M sample), `--no-baseline`, `--csv PATH` (appends),
+  most 2M, else a 1M sample), `--no-baseline` (skip the uncompressed
+  structures), `--csv PATH` (appends),
   `--tag T`, `--seed S`.
 
 Exit code 2 means a verification failure.
@@ -248,10 +274,17 @@ and `text` is the 2-bit text, counted only for structures that need it to
 reject absent k-mers.
 
 CSV columns: `tag, input, shape, algo, max_add, m, kmers, stored, layout,
-index (compressed|baseline|shared), bytes_total, bytes_C, bytes_H, bytes_index,
-bytes_names, bytes_overflow, query_set, op, ns_per_query, positions_per_query,
-queries, reps, block, verify, step1, bytes_text`. `step1` is `names`, `pthash`,
-`bbhash` or `hash`; `bytes_names` holds the step-1 bytes.
+sa (compressed|uncompressed|shared), bytes_total, bytes_C, bytes_H,
+bytes_select, bytes_names, bytes_overflow, query_set, op, ns_per_query,
+positions_per_query, queries, reps, block, verify, step1, bytes_text,
+index_file`.
+- `sa`: `compressed` rows use the index from `algo`; `uncompressed` rows store
+  the whole SA (`algo` is then only the run's label); `shared` marks the
+  step-1-only timing rows.
+- The array is `bytes_C`. The lookup structure is `bytes_H + bytes_select
+  (S_H/S_B) + bytes_names (step 1) + bytes_overflow + bytes_text`.
+- `step1` is `names`, `pthash`, `bbhash` or `hash`; `index_file` is the
+  `--index` file, if any.
 
 ## How it works
 
@@ -318,6 +351,30 @@ same DP. Words pinned that way are forced whole, and a greedy pass then fills
 the remaining partial links. On run-structured inputs the Phase I result is
 within 1–2 % of `lower_bound` (98.6–99.1 % deletion efficiency on n1 and the
 repeat inputs, against 69–81 % for the other algorithms).
+
+**run-dp's forest with an exact root step (`--algo run-pfdp`).** run-dp's
+weak point is the roots: on lextext and gapped shapes most words are roots,
+and run-dp gives them one greedy, size-first pass. run-pfdp keeps run-dp's
+forest and unlimited-reach full links, and settles the roots with
+pseudoforest-dp's exact DP instead (`compress_pseudoforest_dp_`, `run_pfdp`):
+- **Stage R**, in rounds: every run word poses its full link to its topmost
+  intact ancestor; every other word poses its best link net of price (a link
+  reading run word `u` costs `|I_u|`, split over the words whose top link
+  reads `u`). The pseudoforest DP decides all of them together. A run word
+  has a conflict edge only to its own parent (deeper ones re-anchor), and a
+  leaf run word gets a keep credit, its best partial link's coverage, as its
+  fallback. Only the non-run words' chosen links are accepted, so the roots'
+  ranks stay unpinned and a root that loses a round can try another link.
+- **Stage F**: full links, top-down, to the topmost intact ancestor (run-dp's
+  rule).
+- Then ordinary pseudoforest-dp-iterate rounds on the rest, the leftover
+  sweep and Phase II.
+
+On a 10-genome E. coli pangenome after Phase I, at max-add 8, it kept 0.1 %
+fewer positions than run-dp at plain k = 21, 6.7 % fewer at lextext k = 21,
+and 3.6 % fewer at the PatternHunter shape. See the write-up of 2026-11-26.
+The graph build of all pseudoforest-dp variants is deterministic since then:
+results no longer depend on the thread count.
 
 **Choosing the LCP intervals optimally is the open research core of the project**
 (see below); the greedy here is a correct, reasonable baseline.

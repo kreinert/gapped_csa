@@ -9,7 +9,7 @@ all: $(BIN)
 validate: src/validate.cpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) src/validate.cpp -o $@
 
-gcsa: src/main.cpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp src/compress.hpp src/serialize.hpp
+gcsa: src/main.cpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp src/compress.hpp src/serialize.hpp src/index_file.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) src/main.cpp -o $@
 
 bench_repetition: src/bench_repetition.cpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp src/compress.hpp src/serialize.hpp src/random_dna.hpp
@@ -49,7 +49,7 @@ LOOKUP_INCLUDES := -isystem third_party/pthash/include -isystem third_party/ptha
                    -isystem third_party/pthash/external/bits/external/essentials/include \
                    -isystem third_party/pthash/external/xxHash -isystem third_party/pthash/external/mm_file/include \
                    -isystem third_party/sparsepp -isystem third_party/BBHash
-bench_lookup: src/bench_lookup.cpp src/lookup.hpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp src/compress.hpp
+bench_lookup: src/bench_lookup.cpp src/lookup.hpp src/index_file.hpp src/shape.hpp src/gapped_sa.hpp src/sais.hpp src/compress.hpp
 	$(CXX) $(CXXFLAGS) $(NATIVE) $(INCLUDES) $(LOOKUP_INCLUDES) src/bench_lookup.cpp -o $@
 
 .PHONY: all clean
