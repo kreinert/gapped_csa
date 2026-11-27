@@ -19,8 +19,9 @@ a.out
 # cache
 */pycache
 
-# optional vendored libdivsufsort (not required; SA-IS is header-only)
-external/
+# optional vendored libdivsufsort (not required; SA-IS is header-only).
+# Anchored to the repo root so it does not hide third_party/pthash/external/.
+/external/
 
 # local test data / scratch
 *.fasta
