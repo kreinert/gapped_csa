@@ -103,9 +103,16 @@ inline uint64_t gci_table_hash(const CompressedIndex& idx) {
 
 // File name under --index-cache: the SA's text hash, then a hash of the shape
 // argument, algorithm, max-add, phase2 iterations, min-coverage and settings.
+// An algorithm whose results changed under the same settings gets a revision
+// here, so a cache never hands back an index the current code would not build.
+inline const char* gci_algo_revision(const std::string& algo) {
+    if (algo == "run-pfdp") return "r2";   // 2026-11-27: root sources priced (GCSA_RUNPFDP_ROOTPRICE)
+    return "";
+}
 inline std::string gci_file_name(const GciHeader& h) {
-    const std::string key = h.shape + "|" + h.algo + "|" + std::to_string(h.max_add) + "|" +
-                            std::to_string(h.phase2_iters) + "|" + std::to_string(h.min_coverage) + "|" + h.settings;
+    std::string key = h.shape + "|" + h.algo + "|" + std::to_string(h.max_add) + "|" +
+                      std::to_string(h.phase2_iters) + "|" + std::to_string(h.min_coverage) + "|" + h.settings;
+    if (*gci_algo_revision(h.algo)) key += std::string("|") + gci_algo_revision(h.algo);
     char buf[96];
     std::snprintf(buf, sizeof buf, "%016llx_%016llx.gci", (unsigned long long)h.text_hash,
                   (unsigned long long)gcsa_fnv1a(key.data(), key.size()));

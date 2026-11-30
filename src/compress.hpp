@@ -3441,7 +3441,7 @@ private:
         // deleted. The DP still decides with the true coverages; this only
         // changes which single link each word poses.
         if (forest_pref_) {
-            const bool share = gcsa_env_int("GCSA_RUNPFDP_SHARE", 1) != 0;
+            const bool share = gcsa_env_bool("GCSA_RUNPFDP_SHARE", true);
             auto fresh_list = [&](size_t i) -> const std::vector<Candidate>* {
                 if (fresh_new[i]) return &fresh_of[i];
                 auto cit = cand_cache.find(intervals[i].name);
@@ -3462,6 +3462,39 @@ private:
                 });
             std::vector<uint32_t> readers(intervals.size(), 0);
             for (size_t i = 0; i < intervals.size(); ++i) if (top_src[i] >= 0) ++readers[(size_t)top_src[i]];
+            // Root sources. A non-run word S that other words' links can read
+            // (on a plain SA almost always another root) is worth keeping whole
+            // for all of them, but the DP only sees the readers whose one posed
+            // link reads S: with those alone it would link S itself, and the
+            // readers whose first choice read another source would lose their
+            // fallback for good (kestrel, plain k=21: 4,841 such sources, whose
+            // readers removed 858,854 positions under run-dp against 443,066
+            // for the sources' own links). So reading S costs S's own best link
+            // coverage, split over every word with an available candidate
+            // reading S, and readers gather on widely shared sources.
+            // GCSA_RUNPFDP_ROOTPRICE=0 turns it off (the 2026-11-26 behaviour).
+            const bool root_price = gcsa_env_bool("GCSA_RUNPFDP_ROOTPRICE", true);
+            std::vector<int32_t> own_cov(intervals.size(), 0);
+            std::vector<uint32_t> pot_readers(intervals.size(), 0);
+            if (root_price) {
+                for (size_t i = 0; i < intervals.size(); ++i) own_cov[i] = best_of[i].coverage();
+                std::vector<std::vector<int64_t>> reads(intervals.size());
+                gcsa_parallel_for(intervals.size(), [&](size_t i) {
+                    const Interval& iv = intervals[i];
+                    if (is_run((int64_t)i) || iv.hi - iv.lo <= 2 || accepted.count(iv.name)) return;
+                    const std::vector<Candidate>* fresh = fresh_list(i);
+                    if (!fresh) return;
+                    auto& r = reads[i];
+                    for (const auto& c : *fresh) {
+                        if (c.coverage() < kMinCoverage) continue;
+                        if (require_avail && !cand_available_(c)) continue;
+                        const int64_t j = src_index(c);
+                        if (j < 0 || j == (int64_t)i || is_run(j)) continue;
+                        if (std::find(r.begin(), r.end(), j) == r.end()) r.push_back(j);
+                    }
+                });
+                for (size_t i = 0; i < intervals.size(); ++i) for (int64_t j : reads[i]) ++pot_readers[(size_t)j];
+            }
             gcsa_parallel_for(intervals.size(), [&](size_t i) {
                 const Interval& iv = intervals[i];
                 if (is_run((int64_t)i) || iv.hi - iv.lo <= 2 || accepted.count(iv.name)) return;
@@ -3477,6 +3510,8 @@ private:
                     if (is_run(j) && j != (int64_t)i)
                         price = (double)(intervals[(size_t)j].hi - intervals[(size_t)j].lo)
                               / (double)std::max<uint32_t>(1, readers[(size_t)j]);
+                    else if (root_price && j >= 0 && j != (int64_t)i && own_cov[(size_t)j] >= kMinCoverage)
+                        price = (double)own_cov[(size_t)j] / (double)std::max<uint32_t>(1, pot_readers[(size_t)j]);
                     const double net = (double)c.coverage() - price;
                     if (net > pick_net) { pick_net = net; pick = &c; }
                 }

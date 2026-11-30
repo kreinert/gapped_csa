@@ -358,23 +358,45 @@ and run-dp gives them one greedy, size-first pass. run-pfdp keeps run-dp's
 forest and unlimited-reach full links, and settles the roots with
 pseudoforest-dp's exact DP instead (`compress_pseudoforest_dp_`, `run_pfdp`):
 - **Stage R**, in rounds: every run word poses its full link to its topmost
-  intact ancestor; every other word poses its best link net of price (a link
+  intact ancestor; every other word poses its best link net of price. A link
   reading run word `u` costs `|I_u|`, split over the words whose top link
-  reads `u`). The pseudoforest DP decides all of them together. A run word
-  has a conflict edge only to its own parent (deeper ones re-anchor), and a
-  leaf run word gets a keep credit, its best partial link's coverage, as its
-  fallback. Only the non-run words' chosen links are accepted, so the roots'
-  ranks stay unpinned and a root that loses a round can try another link.
+  reads `u` (`GCSA_RUNPFDP_SHARE=0`: not split). A link reading a non-run
+  word `S`, usually another root, costs `S`'s own best link coverage, split
+  over every word with an available link reading `S`
+  (`GCSA_RUNPFDP_ROOTPRICE=0` turns this off). The pseudoforest DP decides
+  all of them together. A run word has a conflict edge only to its own parent
+  (deeper ones re-anchor), and a leaf run word gets a keep credit, its best
+  partial link's coverage, as its fallback. Only the non-run words' chosen
+  links are accepted, so the roots' ranks stay unpinned and a root that loses
+  a round can try another link.
 - **Stage F**: full links, top-down, to the topmost intact ancestor (run-dp's
   rule).
 - Then ordinary pseudoforest-dp-iterate rounds on the rest, the leftover
   sweep and Phase II.
 
-On a 10-genome E. coli pangenome after Phase I, at max-add 8, it kept 0.1 %
-fewer positions than run-dp at plain k = 21, 6.7 % fewer at lextext k = 21,
-and 3.6 % fewer at the PatternHunter shape. See the write-up of 2026-11-26.
-The graph build of all pseudoforest-dp variants is deterministic since then:
-results no longer depend on the thread count.
+The root-source price (added 2026-11-27) is there because the DP only sees
+the readers whose one posed link reads a source. Without it, it linked
+sources that several other roots could have read, and those roots lost
+their fallback for good. On kestrel, plain k = 21, run-pfdp went from 0.7 %
+more positions than run-dp after Phase I to 0.2 % fewer. It does not change
+the cached-index format, but `.gci` names for run-pfdp carry a revision
+(`gci_algo_revision`), so an index cached by the earlier version is not
+reused.
+
+Phase I, max-add 8, with the root-source price (|C| against run-dp):
+
+| input | plain 21 | plain 30 | lextext 21 | gapped 11/18 | gapped 11/16 |
+|---|---|---|---|---|---|
+| E. coli, 1 genome | −0.00 % | −0.00 % | −0.00 % | −0.01 % | −0.01 % |
+| E. coli, 10 genomes | −0.08 % | −0.05 % | −6.1 % | −4.9 % | −5.0 % |
+| kestrel | −0.18 % | −0.16 % | −0.73 % | −1.8 % | −2.3 % |
+
+Converged (retarget and LNS run to their fixed point), max-add 8: 10 genomes
+plain 21 −0.01 %, lextext 21 −0.19 %, gapped 11/18 −3.1 %; kestrel gapped
+11/18 −1.3 %, but kestrel plain 21 +0.9 %: Phase II gains more starting from
+run-dp's solution there. run-pfdp takes 1.3–5× run-dp's Phase I time.
+The graph build of all pseudoforest-dp variants is deterministic since
+2026-11-26: results no longer depend on the thread count.
 
 **Choosing the LCP intervals optimally is the open research core of the project**
 (see below); the greedy here is a correct, reasonable baseline.
